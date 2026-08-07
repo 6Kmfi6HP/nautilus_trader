@@ -73,8 +73,8 @@ use self::{
         request_book_snapshot, request_data, request_instrument, request_instruments,
         request_trades,
     },
-    runtime::is_instrument_expired,
-    subscriptions::{resolve_token_id_from, sync_ws_subscription_async},
+    runtime::{LiveBookOwner, is_instrument_expired},
+    subscriptions::{resolve_token_id_from, sync_ws_subscription_with_rearm_async},
 };
 use crate::{
     common::consts::POLYMARKET_VENUE,
@@ -142,6 +142,7 @@ pub struct PolymarketDataClient {
     token_meta: Arc<DashMap<Ustr, TokenMeta>>,
     order_books: Arc<DashMap<InstrumentId, OrderBook>>,
     last_quotes: Arc<DashMap<InstrumentId, QuoteTick>>,
+    live_book_locks: Arc<DashMap<InstrumentId, Arc<StdMutex<()>>>>,
     active_quote_subs: Arc<AtomicSet<InstrumentId>>,
     active_delta_subs: Arc<AtomicSet<InstrumentId>>,
     active_trade_subs: Arc<AtomicSet<InstrumentId>>,
@@ -232,6 +233,7 @@ impl PolymarketDataClient {
             token_meta: Arc::new(DashMap::new()),
             order_books: Arc::new(DashMap::new()),
             last_quotes: Arc::new(DashMap::new()),
+            live_book_locks: Arc::new(DashMap::new()),
             active_quote_subs: Arc::new(AtomicSet::new()),
             active_delta_subs: Arc::new(AtomicSet::new()),
             active_trade_subs: Arc::new(AtomicSet::new()),
@@ -351,6 +353,10 @@ impl PolymarketDataClient {
     // concurrent subscribe/unsubscribe calls deliver commands to the WS handler
     // in a consistent order with the final `active_*_subs` state.
     fn sync_ws_subscription(&self, instrument_id: InstrumentId) {
+        self.sync_ws_subscription_with_rearm(instrument_id, false);
+    }
+
+    fn sync_ws_subscription_with_rearm(&self, instrument_id: InstrumentId, rearm_live_book: bool) {
         let token_id_str = match self.resolve_token_id(instrument_id) {
             Ok(s) => s,
             Err(_) => return,
@@ -362,7 +368,7 @@ impl PolymarketDataClient {
         let ws_sub_mutex = self.ws_sub_mutex.clone();
         let ws = self.ws_client.handle();
 
-        get_runtime().spawn(sync_ws_subscription_async(
+        get_runtime().spawn(sync_ws_subscription_with_rearm_async(
             instrument_id,
             token_id_str,
             active_quote_subs,
@@ -370,8 +376,39 @@ impl PolymarketDataClient {
             active_trade_subs,
             ws_open_tokens,
             ws_sub_mutex,
+            rearm_live_book,
             ws,
         ));
+    }
+
+    fn acquire_live_book_owner(&self, instrument_id: InstrumentId, owner: LiveBookOwner) -> bool {
+        let asset_lock = runtime::live_book_lock(&self.live_book_locks, instrument_id);
+        let _guard = asset_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let first_owner = !self.active_quote_subs.contains(&instrument_id)
+            && !self.active_delta_subs.contains(&instrument_id);
+        match owner {
+            LiveBookOwner::Quote => self.active_quote_subs.insert(instrument_id),
+            LiveBookOwner::Delta => {
+                self.active_delta_subs.insert(instrument_id);
+                self.order_books
+                    .entry(instrument_id)
+                    .or_insert_with(|| OrderBook::new(instrument_id, BookType::L2_MBP));
+            }
+        }
+        first_owner
+    }
+
+    fn remember_final_live_book_owner_release(&self, instrument_id: InstrumentId) {
+        if self.active_quote_subs.contains(&instrument_id)
+            || self.active_delta_subs.contains(&instrument_id)
+        {
+            return;
+        }
+        if let Ok(asset_id) = self.resolve_token_id(instrument_id) {
+            self.book_recovery.remember_owner_release(&asset_id);
+        }
     }
 }
 
@@ -512,17 +549,14 @@ impl DataClient for PolymarketDataClient {
         }
 
         // Mark intent before routing so unsubscribe can race-safely clear it.
-        self.active_delta_subs.insert(instrument_id);
-        self.order_books
-            .entry(instrument_id)
-            .or_insert_with(|| OrderBook::new(instrument_id, BookType::L2_MBP));
+        self.acquire_live_book_owner(instrument_id, LiveBookOwner::Delta);
 
         if !cached {
             self.queue_pending_load(instrument_id);
             return Ok(());
         }
 
-        self.sync_ws_subscription(instrument_id);
+        self.sync_ws_subscription_with_rearm(instrument_id, true);
         Ok(())
     }
 
@@ -570,14 +604,14 @@ impl DataClient for PolymarketDataClient {
             );
         }
 
-        self.active_quote_subs.insert(instrument_id);
+        self.acquire_live_book_owner(instrument_id, LiveBookOwner::Quote);
 
         if !cached {
             self.queue_pending_load(instrument_id);
             return Ok(());
         }
 
-        self.sync_ws_subscription(instrument_id);
+        self.sync_ws_subscription_with_rearm(instrument_id, true);
         Ok(())
     }
 
@@ -620,20 +654,18 @@ impl DataClient for PolymarketDataClient {
 
     fn unsubscribe_book_deltas(&mut self, cmd: &UnsubscribeBookDeltas) -> anyhow::Result<()> {
         let instrument_id = cmd.instrument_id;
-        self.active_delta_subs.remove(&instrument_id);
-        self.pending_snapshot_after_tick_change
-            .remove(&instrument_id);
-        self.drop_pending_if_unwanted(instrument_id);
-        self.drop_local_book_state_if_unwanted(instrument_id);
+        if self.release_live_book_owner(instrument_id, LiveBookOwner::Delta) {
+            self.remember_final_live_book_owner_release(instrument_id);
+        }
         self.sync_ws_subscription(instrument_id);
         Ok(())
     }
 
     fn unsubscribe_quotes(&mut self, cmd: &UnsubscribeQuotes) -> anyhow::Result<()> {
         let instrument_id = cmd.instrument_id;
-        self.active_quote_subs.remove(&instrument_id);
-        self.drop_pending_if_unwanted(instrument_id);
-        self.drop_local_book_state_if_unwanted(instrument_id);
+        if self.release_live_book_owner(instrument_id, LiveBookOwner::Quote) {
+            self.remember_final_live_book_owner_release(instrument_id);
+        }
         self.sync_ws_subscription(instrument_id);
         Ok(())
     }

@@ -82,6 +82,7 @@ pub(super) fn request_data(client: &PolymarketDataClient, request: RequestCustom
         filters: client.provider.filters(),
         order_books: client.order_books.clone(),
         last_quotes: client.last_quotes.clone(),
+        live_book_locks: client.live_book_locks.clone(),
         active_quote_subs: client.active_quote_subs.clone(),
         active_delta_subs: client.active_delta_subs.clone(),
         active_trade_subs: client.active_trade_subs.clone(),

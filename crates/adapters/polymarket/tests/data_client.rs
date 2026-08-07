@@ -49,7 +49,8 @@ use nautilus_common::{
             BookRecoveryBatch, BookRecoveryCommit, RefreshBookSubscription, RequestBookSnapshot,
             RequestInstrument, RequestInstruments, RequestTrades, SubscribeBookDeltas,
             SubscribeBookDepth10, SubscribeInstrument, SubscribeInstrumentClose,
-            SubscribeInstrumentStatus, SubscribeQuotes, UnsubscribeInstrument,
+            SubscribeInstrumentStatus, SubscribeQuotes, SubscribeTrades, UnsubscribeBookDeltas,
+            UnsubscribeInstrument, UnsubscribeQuotes,
         },
     },
     testing::wait_until_async,
@@ -397,6 +398,165 @@ async fn market_payload_count(state: &TestServerState, empty_assets: bool) -> us
                 .is_some_and(|ids| ids.is_empty() == empty_assets)
         })
         .count()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LiveBookOwnerKind {
+    Delta,
+    Quote,
+}
+
+fn subscribe_deltas(client: &mut PolymarketDataClient, instrument_id: InstrumentId) {
+    client
+        .subscribe_book_deltas(SubscribeBookDeltas::new(
+            instrument_id,
+            BookType::L2_MBP,
+            Some(*POLYMARKET_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            true,
+            None,
+            None,
+        ))
+        .expect("subscribe book deltas");
+}
+
+fn subscribe_quotes(client: &mut PolymarketDataClient, instrument_id: InstrumentId) {
+    client
+        .subscribe_quotes(SubscribeQuotes::new(
+            instrument_id,
+            Some(*POLYMARKET_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("subscribe quotes");
+}
+
+fn unsubscribe_deltas(client: &mut PolymarketDataClient, instrument_id: InstrumentId) {
+    client
+        .unsubscribe_book_deltas(&UnsubscribeBookDeltas::new(
+            instrument_id,
+            Some(*POLYMARKET_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("unsubscribe book deltas");
+}
+
+fn unsubscribe_quotes(client: &mut PolymarketDataClient, instrument_id: InstrumentId) {
+    client
+        .unsubscribe_quotes(&UnsubscribeQuotes::new(
+            instrument_id,
+            Some(*POLYMARKET_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("unsubscribe quotes");
+}
+
+fn refresh_deltas(client: &mut PolymarketDataClient, instrument_id: InstrumentId) {
+    client
+        .refresh_book_subscription(RefreshBookSubscription::new(
+            instrument_id,
+            Some(*POLYMARKET_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("refresh book subscription");
+}
+
+async fn prime_instrument(
+    client: &PolymarketDataClient,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    instrument_id: InstrumentId,
+) {
+    let request_id = UUID4::new();
+    client
+        .request_instrument(RequestInstrument::new(
+            instrument_id,
+            None,
+            None,
+            Some(*POLYMARKET_CLIENT_ID),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("prime instrument cache");
+    let _ = collect_data_events_until_response(rx, request_id, Duration::from_secs(5)).await;
+}
+
+async fn push_market_message(state: &TestServerState, mut message: Value, timestamp: &str) {
+    match message.get("event_type").and_then(Value::as_str) {
+        Some("book") => {
+            message["asset_id"] = Value::String(TEST_TOKEN_ID_YES.to_string());
+            message["market"] = Value::String(TEST_CONDITION_ID.to_string());
+        }
+        Some("price_change") => {
+            message["market"] = Value::String(TEST_CONDITION_ID.to_string());
+            message["price_changes"][0]["asset_id"] = Value::String(TEST_TOKEN_ID_YES.to_string());
+        }
+        other => panic!("unsupported market fixture type: {other:?}"),
+    }
+    message["timestamp"] = Value::String(timestamp.to_string());
+    state
+        .market_sender
+        .lock()
+        .await
+        .clone()
+        .expect("active market connection sender")
+        .send(Message::Text(
+            serde_json::json!([message]).to_string().into(),
+        ))
+        .expect("push market message");
+}
+
+async fn next_live_book_event_at(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    instrument_id: InstrumentId,
+    owner: LiveBookOwnerKind,
+    timestamp_ms: u64,
+    stage: &str,
+) {
+    let expected = UnixNanos::from(timestamp_ms * 1_000_000);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let Some(event) = rx.recv().await else {
+                panic!("data event channel closed before live-book event");
+            };
+            let observed = match (owner, event) {
+                (LiveBookOwnerKind::Delta, DataEvent::Data(NautilusData::Deltas(deltas))) => {
+                    (deltas.instrument_id == instrument_id).then_some(deltas.ts_event)
+                }
+                (LiveBookOwnerKind::Quote, DataEvent::Data(NautilusData::Quote(quote))) => {
+                    (quote.instrument_id == instrument_id).then_some(quote.ts_event)
+                }
+                _ => None,
+            };
+            if let Some(observed) = observed {
+                assert_eq!(
+                    observed, expected,
+                    "unexpected live-book generation emitted at {stage}"
+                );
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for live-book event at {stage}"));
 }
 
 #[rstest]
@@ -1086,6 +1246,181 @@ async fn silent_shard_uses_rest_recovery_then_accepts_websocket_snapshot_takeove
     );
     acknowledge_recovery(ws_batch, instrument_id);
 
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[case::delta(LiveBookOwnerKind::Delta)]
+#[case::quote(LiveBookOwnerKind::Quote)]
+#[tokio::test]
+async fn final_live_book_owner_readd_commits_new_snapshot_and_subsequent_delta(
+    #[case] owner: LiveBookOwnerKind,
+) {
+    let state = TestServerState::default();
+    *state.gamma_response.lock().await = Some(serde_json::json!([gamma_market_request_fixture()]));
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx) = create_test_data_client(addr);
+    let instrument_id = yes_instrument_id();
+    prime_instrument(&client, &mut rx, instrument_id).await;
+    client.connect().await.expect("connect");
+
+    subscribe_deltas(&mut client, instrument_id);
+    if matches!(owner, LiveBookOwnerKind::Quote) {
+        subscribe_quotes(&mut client, instrument_id);
+    }
+    wait_for_market_payload_count(&state, 1, false, Duration::from_secs(5)).await;
+
+    push_market_message(
+        &state,
+        load_json("ws_market_book_msg.json"),
+        "1703875201000",
+    )
+    .await;
+    next_live_book_event_at(
+        &mut rx,
+        instrument_id,
+        owner,
+        1_703_875_201_000,
+        "initial subscription",
+    )
+    .await;
+
+    if matches!(owner, LiveBookOwnerKind::Quote) {
+        unsubscribe_deltas(&mut client, instrument_id);
+        unsubscribe_quotes(&mut client, instrument_id);
+    } else {
+        unsubscribe_deltas(&mut client, instrument_id);
+    }
+    wait_for_market_payload_count(&state, 2, false, Duration::from_secs(5)).await;
+
+    match owner {
+        LiveBookOwnerKind::Delta => subscribe_deltas(&mut client, instrument_id),
+        LiveBookOwnerKind::Quote => subscribe_quotes(&mut client, instrument_id),
+    }
+    wait_for_market_payload_count(&state, 5, false, Duration::from_secs(5)).await;
+
+    push_market_message(
+        &state,
+        load_json("ws_market_book_msg.json"),
+        "1703875202000",
+    )
+    .await;
+    let replacement_batch = next_recovery_batch(&mut rx, Duration::from_secs(5)).await;
+    assert_eq!(replacement_batch.recovery_epoch, 1);
+    acknowledge_recovery(replacement_batch, instrument_id);
+    if matches!(owner, LiveBookOwnerKind::Quote) {
+        next_live_book_event_at(
+            &mut rx,
+            instrument_id,
+            owner,
+            1_703_875_202_000,
+            "replacement recovery",
+        )
+        .await;
+    }
+
+    push_market_message(
+        &state,
+        load_json("ws_market_price_change_msg.json"),
+        "1703875203000",
+    )
+    .await;
+    next_live_book_event_at(
+        &mut rx,
+        instrument_id,
+        owner,
+        1_703_875_203_000,
+        "subsequent delta",
+    )
+    .await;
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test]
+async fn trade_owned_token_readd_supersedes_claimed_old_ack_and_commits_new_epoch() {
+    let state = TestServerState::default();
+    *state.gamma_response.lock().await = Some(serde_json::json!([gamma_market_request_fixture()]));
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx) = create_test_data_client(addr);
+    let instrument_id = yes_instrument_id();
+    prime_instrument(&client, &mut rx, instrument_id).await;
+    client.connect().await.expect("connect");
+
+    subscribe_deltas(&mut client, instrument_id);
+    client
+        .subscribe_trades(SubscribeTrades::new(
+            instrument_id,
+            Some(*POLYMARKET_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("subscribe trades");
+    wait_for_market_payload_count(&state, 1, false, Duration::from_secs(5)).await;
+
+    refresh_deltas(&mut client, instrument_id);
+    wait_for_market_payload_count(&state, 3, false, Duration::from_secs(5)).await;
+    push_market_message(
+        &state,
+        load_json("ws_market_book_msg.json"),
+        "1703875201000",
+    )
+    .await;
+    let old_batch = next_recovery_batch(&mut rx, Duration::from_secs(5)).await;
+    let old_epoch = old_batch.recovery_epoch;
+    old_batch
+        .commit_ticket
+        .try_claim()
+        .expect("claim old recovery before owner release");
+
+    unsubscribe_deltas(&mut client, instrument_id);
+    subscribe_deltas(&mut client, instrument_id);
+    wait_for_market_payload_count(&state, 5, false, Duration::from_secs(5)).await;
+
+    old_batch
+        .commit_ticket
+        .complete_applied()
+        .expect("claimed old commit completes locally");
+    old_batch
+        .completion
+        .send(BookRecoveryCommit::Applied {
+            instrument_id,
+            recovery_epoch: old_epoch,
+            connection_epoch: old_batch.connection_epoch,
+            ts_last: old_batch.expected_ts_last,
+        })
+        .expect("old ACK receiver remains available");
+
+    push_market_message(
+        &state,
+        load_json("ws_market_book_msg.json"),
+        "1703875202000",
+    )
+    .await;
+    let replacement_batch = next_recovery_batch(&mut rx, Duration::from_secs(5)).await;
+    assert!(replacement_batch.recovery_epoch > old_epoch);
+    acknowledge_recovery(replacement_batch, instrument_id);
+
+    push_market_message(
+        &state,
+        load_json("ws_market_price_change_msg.json"),
+        "1703875203000",
+    )
+    .await;
+    next_live_book_event_at(
+        &mut rx,
+        instrument_id,
+        LiveBookOwnerKind::Delta,
+        1_703_875_203_000,
+        "subsequent delta after old ACK",
+    )
+    .await;
+
+    assert_eq!(market_payload_count(&state, false).await, 5);
     client.disconnect().await.expect("disconnect");
 }
 

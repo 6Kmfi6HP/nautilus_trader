@@ -25,8 +25,11 @@ use nautilus_model::{
 use super::{
     PolymarketDataClient,
     instruments::cache_instrument,
-    runtime::{is_instrument_expired, retire_local_instrument_state},
-    subscriptions::{resolve_token_id_from, sync_ws_subscription_async},
+    runtime::{
+        LiveBookOwner, is_instrument_expired, release_live_book_owner,
+        retire_local_instrument_state,
+    },
+    subscriptions::{resolve_token_id_from, sync_ws_subscription_with_rearm_async},
 };
 use crate::{
     common::consts::GAMMA_CONDITION_IDS_BATCH_SIZE, http::query::GetGammaMarketsParams,
@@ -61,16 +64,25 @@ impl PolymarketDataClient {
         pending.remove(&instrument_id);
     }
 
-    pub(super) fn drop_local_book_state_if_unwanted(&self, instrument_id: InstrumentId) {
-        // Stale book/quote leaks across resubscribes
-        if self.active_quote_subs.contains(&instrument_id)
-            || self.active_delta_subs.contains(&instrument_id)
-        {
-            return;
-        }
-
-        self.order_books.remove(&instrument_id);
-        self.last_quotes.remove(&instrument_id);
+    pub(super) fn release_live_book_owner(
+        &self,
+        instrument_id: InstrumentId,
+        owner: LiveBookOwner,
+    ) -> bool {
+        release_live_book_owner(
+            instrument_id,
+            owner,
+            &self.instruments,
+            &self.live_book_locks,
+            &self.book_recovery,
+            &self.order_books,
+            &self.last_quotes,
+            &self.active_quote_subs,
+            &self.active_delta_subs,
+            &self.active_trade_subs,
+            &self.pending_snapshot_after_tick_change,
+            &self.pending_auto_loads,
+        )
     }
 
     fn ensure_auto_load_task(&self) {
@@ -108,6 +120,8 @@ impl PolymarketDataClient {
         let cancellation = self.cancellation_token.clone();
         let order_books = self.order_books.clone();
         let last_quotes = self.last_quotes.clone();
+        let live_book_locks = self.live_book_locks.clone();
+        let book_recovery = self.book_recovery.clone();
         let resolve_poll_watchlist = self.resolve_poll_watchlist.clone();
         let pending_snapshot_after_tick_change = self.pending_snapshot_after_tick_change.clone();
 
@@ -225,6 +239,8 @@ impl PolymarketDataClient {
                                 &token_meta,
                                 &order_books,
                                 &last_quotes,
+                                &live_book_locks,
+                                &book_recovery,
                                 &active_quote_subs,
                                 &active_delta_subs,
                                 &active_trade_subs,
@@ -269,7 +285,7 @@ impl PolymarketDataClient {
 
                         if loaded_ids.contains(id) {
                             if let Ok(token_id) = resolve_token_id_from(&instruments, *id) {
-                                sync_ws_subscription_async(
+                                sync_ws_subscription_with_rearm_async(
                                     *id,
                                     token_id,
                                     active_quote_subs.clone(),
@@ -277,6 +293,7 @@ impl PolymarketDataClient {
                                     active_trade_subs.clone(),
                                     ws_open_tokens.clone(),
                                     ws_sub_mutex.clone(),
+                                    true,
                                     ws_client.clone(),
                                 )
                                 .await;

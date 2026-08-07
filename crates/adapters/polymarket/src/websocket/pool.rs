@@ -92,6 +92,7 @@ struct PoolState {
 #[derive(Debug, Default)]
 struct RefreshBatchState {
     pending: AHashSet<String>,
+    pending_owner_rearms: AHashSet<String>,
     wire_in_flight: AHashSet<String>,
     active_recoveries: AHashMap<String, u64>,
     waiters: Vec<tokio::sync::oneshot::Sender<Result<(), SharedRefreshError>>>,
@@ -442,6 +443,22 @@ impl PolymarketMarketPoolHandle {
     ///
     /// Returns an error when an asset is not currently assigned or a command cannot be sent.
     pub async fn refresh_market(&self, asset_ids: Vec<String>) -> anyhow::Result<()> {
+        self.queue_refresh(asset_ids, false).await
+    }
+
+    /// Re-arms cancelled recovery after a live-book owner is added again.
+    ///
+    /// Assets without a cancelled recovery generation are ignored, so the first
+    /// live-book owner does not add a redundant refresh to its initial subscribe.
+    pub(crate) async fn rearm_market(&self, asset_ids: Vec<String>) -> anyhow::Result<()> {
+        self.queue_refresh(asset_ids, true).await
+    }
+
+    async fn queue_refresh(
+        &self,
+        asset_ids: Vec<String>,
+        owner_rearm_only: bool,
+    ) -> anyhow::Result<()> {
         self.inner.ensure_terminal_listener();
         {
             let state = self.inner.state.lock().expect("pool state mutex poisoned");
@@ -456,13 +473,30 @@ impl PolymarketMarketPoolHandle {
 
         let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
         let should_drain = {
+            let recovery = self.inner.book_recovery();
             let mut refresh = self.inner.refresh_state.lock().await;
+            let mut accepted = false;
             for asset_id in asset_ids {
-                if !refresh.wire_in_flight.contains(&asset_id)
-                    && !refresh.active_recoveries.contains_key(&asset_id)
-                {
-                    refresh.pending.insert(asset_id);
+                let owner_rearm = owner_rearm_only && recovery.take_owner_rearm(&asset_id);
+                if owner_rearm_only && !owner_rearm {
+                    continue;
                 }
+                if owner_rearm
+                    || (!refresh.wire_in_flight.contains(&asset_id)
+                        && !refresh.active_recoveries.contains_key(&asset_id))
+                {
+                    if owner_rearm_only {
+                        refresh.active_recoveries.remove(&asset_id);
+                    }
+                    if owner_rearm {
+                        refresh.pending_owner_rearms.insert(asset_id.clone());
+                    }
+                    refresh.pending.insert(asset_id);
+                    accepted = true;
+                }
+            }
+            if !accepted {
+                return Ok(());
             }
             refresh.waiters.push(completion_tx);
             if refresh.draining {
@@ -549,7 +583,7 @@ impl PoolInner {
         // Let commands from the same runner drain join this batch.
         nautilus_common::live::dst::task::yield_now().await;
         loop {
-            let mut ids = {
+            let (mut ids, owner_rearm_ids) = {
                 let mut refresh = self.refresh_state.lock().await;
                 if refresh.pending.is_empty() {
                     refresh.draining = false;
@@ -561,8 +595,13 @@ impl PoolInner {
                     return;
                 }
                 let ids = refresh.pending.drain().collect::<Vec<_>>();
+                let owner_rearm_ids = ids
+                    .iter()
+                    .filter(|id| refresh.pending_owner_rearms.remove(*id))
+                    .cloned()
+                    .collect::<Vec<_>>();
                 refresh.wire_in_flight.extend(ids.iter().cloned());
-                ids
+                (ids, owner_rearm_ids)
             };
             ids.sort_unstable();
 
@@ -575,6 +614,14 @@ impl PoolInner {
                     if let Some((key, _)) = recovery.current_state(&id) {
                         refresh.active_recoveries.insert(id, key.recovery_epoch);
                     }
+                }
+                for id in owner_rearm_ids {
+                    recovery.remember_owner_release(&id);
+                }
+                let deferred_owner_rearms =
+                    refresh.pending_owner_rearms.drain().collect::<Vec<_>>();
+                for id in deferred_owner_rearms {
+                    recovery.remember_owner_release(&id);
                 }
                 refresh.pending.clear();
                 refresh.draining = false;
@@ -1139,6 +1186,10 @@ impl PolymarketMarketPoolHandle {
             inner: Arc::new(inner),
         }
     }
+
+    pub(crate) fn book_recovery_for_test(&self) -> LiveBookRecovery {
+        self.inner.book_recovery()
+    }
 }
 
 #[cfg(test)]
@@ -1573,6 +1624,101 @@ mod tests {
         ));
         assert!(rx.try_recv().is_err(), "duplicate must not resend");
         assert_eq!(handle.inner.subscription_count_for_test(), 1);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn completed_ordinary_recovery_does_not_rearm_on_live_owner_subscribe() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
+        let handle = Handle::test_single_shard(tx, &["token-a"]);
+        let recovery = handle.inner.book_recovery();
+        let key = recovery.begin(
+            vec!["token-a".to_string()],
+            1,
+            PRIMARY_SHARD_ID as u64,
+            0,
+            Duration::ZERO,
+        )[0]
+        .clone();
+        let AcceptSnapshotResult::Commit(batch) = recovery.accept_snapshot(
+            MarketIngress {
+                message: MarketWsMessage::Book(book_snapshot("token-a")),
+                shard_id: PRIMARY_SHARD_ID as u64,
+                connection_epoch: 1,
+                ingress_ordinal: 1,
+            },
+            Duration::ZERO,
+        ) else {
+            panic!("ordinary recovery snapshot should create a commit");
+        };
+        batch.commit_ticket.try_claim().unwrap();
+        batch.commit_ticket.complete_applied().unwrap();
+        assert!(matches!(
+            recovery.acknowledge(&key, 1, LiveBookRecoverySource::WebSocket, Duration::ZERO,),
+            Some(LiveBookRecoveryAck::Released(_))
+        ));
+
+        handle
+            .rearm_market(vec!["token-a".to_string()])
+            .await
+            .expect("duplicate or second-owner subscribe remains a no-op");
+
+        assert!(!recovery.needs_owner_rearm("token-a"));
+        assert!(
+            rx.try_recv().is_err(),
+            "ordinary recovery is not owner history"
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn owner_rearm_queues_behind_existing_wire_refresh() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
+        let handle = Handle::test_single_shard(tx, &["token-a"]);
+        let recovery = handle.inner.book_recovery();
+        recovery.remember_owner_release("token-a");
+
+        let first = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.refresh_market(vec!["token-a".to_string()]).await }
+        });
+        let HandlerCommand::RefreshMarket {
+            completion: first_completion,
+            ..
+        } = rx.recv().await.expect("first wire refresh")
+        else {
+            panic!("expected first wire refresh");
+        };
+
+        let rearm = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.rearm_market(vec!["token-a".to_string()]).await }
+        });
+        nautilus_common::live::dst::task::yield_now().await;
+        assert!(
+            rx.try_recv().is_err(),
+            "rearm must queue behind in-flight wire"
+        );
+
+        first_completion
+            .send(Ok(()))
+            .expect("complete first refresh");
+        let HandlerCommand::RefreshMarket {
+            asset_ids,
+            completion: rearm_completion,
+        } = rx.recv().await.expect("queued owner rearm")
+        else {
+            panic!("expected queued owner rearm");
+        };
+        assert_eq!(asset_ids, ["token-a"]);
+        rearm_completion
+            .send(Err(anyhow::anyhow!("owner rearm wire failed")))
+            .expect("fail owner rearm");
+
+        assert!(first.await.unwrap().is_err());
+        assert!(rearm.await.unwrap().is_err());
+        assert!(recovery.needs_owner_rearm("token-a"));
+        assert!(rx.try_recv().is_err());
     }
 
     #[rstest]
