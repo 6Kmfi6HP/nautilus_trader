@@ -349,6 +349,26 @@ pub struct ClobBookLevel {
     pub size: String,
 }
 
+/// Recovery-only request item for the CLOB `POST /books` endpoint.
+#[derive(Clone, Debug, Serialize)]
+pub struct ClobBookRequest<'a> {
+    pub token_id: &'a str,
+}
+
+/// Recovery-only response from the CLOB `POST /books` endpoint.
+///
+/// Unlike [`ClobBookResponse`], this type retains venue metadata required to
+/// associate and order a batch of snapshots safely.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ClobBookSnapshotResponse {
+    pub market: String,
+    pub asset_id: String,
+    pub hash: String,
+    pub timestamp: String,
+    pub bids: Vec<ClobBookLevel>,
+    pub asks: Vec<ClobBookLevel>,
+}
+
 /// Response from the CLOB `GET /book` endpoint.
 ///
 /// Extra fields (`market`, `asset_id`, `hash`, `timestamp`) are silently ignored.

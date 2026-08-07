@@ -26,7 +26,8 @@ use nautilus_model::events::PositionEvent;
 
 use super::{
     PolymarketDataClient,
-    dispatch::{WsMessageContext, handle_ws_message},
+    dispatch::{WsMessageContext, handle_ws_message_with_recovery},
+    live_book_recovery_config,
     runtime::{retire_expired_local_instruments, seed_token_meta_from_live_instruments},
 };
 use crate::{
@@ -36,8 +37,126 @@ use crate::{
         fetch_and_apply_resolutions_by_condition_ids, pause_resolve_watch_entries,
         update_resolve_watchlist_from_position_event,
     },
-    websocket::messages::PolymarketWsMessage,
+    websocket::{
+        messages::{PolymarketBookLevel, PolymarketBookSnapshot, PolymarketWsMessage},
+        pool::RecoverySnapshotSubmissionOutcome,
+        recovery::{
+            LiveBookRecovery, LiveBookRecoveryAction, LiveBookRecoverySource,
+            LiveBookRecoveryStatus, LiveBookRecoveryTerminal,
+        },
+    },
 };
+
+const DEFAULT_BOOK_RECOVERY_RECONNECT_BACKOFF_SECS: [u64; 5] = [30, 60, 120, 240, 600];
+
+fn normalized_reconnect_backoffs(configured: &[u64]) -> Vec<Duration> {
+    let mut seconds = if configured.is_empty() {
+        DEFAULT_BOOK_RECOVERY_RECONNECT_BACKOFF_SECS.to_vec()
+    } else {
+        configured.iter().map(|seconds| (*seconds).max(1)).collect()
+    };
+    seconds.sort_unstable();
+    seconds.dedup();
+    seconds.into_iter().map(Duration::from_secs).collect()
+}
+
+#[derive(Debug)]
+struct ReconnectRetryState {
+    backoffs: Vec<Duration>,
+    next_delay_index: usize,
+    deadline: Duration,
+    attempts: usize,
+}
+
+impl ReconnectRetryState {
+    fn new(backoffs: Vec<Duration>, first_deadline: Duration) -> Self {
+        debug_assert!(!backoffs.is_empty());
+        Self {
+            backoffs,
+            next_delay_index: 1,
+            deadline: first_deadline,
+            attempts: 0,
+        }
+    }
+
+    fn advance_after_failure(&mut self, now: Duration) {
+        self.attempts += 1;
+        let index = self.next_delay_index.min(self.backoffs.len() - 1);
+        self.deadline = now.saturating_add(self.backoffs[index]);
+        self.next_delay_index = index.saturating_add(1).min(self.backoffs.len() - 1);
+    }
+
+    fn attempt_number(&self) -> usize {
+        self.attempts
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RestAssetPollState {
+    recovery_epoch: u64,
+    next_poll_at: Duration,
+    error_backoff: Duration,
+}
+
+impl RestAssetPollState {
+    fn new(recovery_epoch: u64, now: Duration, poll_interval: Duration) -> Self {
+        Self {
+            recovery_epoch,
+            next_poll_at: now,
+            error_backoff: poll_interval,
+        }
+    }
+
+    fn mark_success(&mut self, now: Duration, poll_interval: Duration) {
+        self.next_poll_at = now.saturating_add(poll_interval);
+        self.error_backoff = poll_interval;
+    }
+
+    fn mark_error(&mut self, now: Duration, maximum: Duration) {
+        self.next_poll_at = now.saturating_add(self.error_backoff);
+        self.error_backoff = advance_rest_error_backoff(self.error_backoff, maximum);
+    }
+}
+
+fn current_epoch_status(
+    recovery: &LiveBookRecovery,
+    asset_id: &str,
+    recovery_epoch: u64,
+) -> Option<LiveBookRecoveryStatus> {
+    recovery
+        .current_state(asset_id)
+        .filter(|(key, _)| key.recovery_epoch == recovery_epoch)
+        .map(|(_, status)| status)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryRetryWake {
+    Deadline,
+    StateChanged,
+    Stop,
+}
+
+async fn wait_for_recovery_retry(
+    cancellation: &tokio_util::sync::CancellationToken,
+    terminal_rx: &mut tokio::sync::broadcast::Receiver<LiveBookRecoveryTerminal>,
+    delay: Duration,
+) -> RecoveryRetryWake {
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => RecoveryRetryWake::Stop,
+        terminal = terminal_rx.recv() => match terminal {
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => RecoveryRetryWake::Stop,
+            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                RecoveryRetryWake::StateChanged
+            }
+        },
+        () = nautilus_common::live::dst::time::sleep(delay) => RecoveryRetryWake::Deadline,
+    }
+}
+
+fn advance_rest_error_backoff(current: Duration, maximum: Duration) -> Duration {
+    current.saturating_mul(2).min(maximum)
+}
 
 impl PolymarketDataClient {
     fn ensure_position_event_subscription(&mut self) {
@@ -66,6 +185,8 @@ impl PolymarketDataClient {
         mut rx: tokio::sync::mpsc::UnboundedReceiver<PolymarketWsMessage>,
     ) {
         let cancellation = self.cancellation_token.clone();
+        let book_recovery = self.book_recovery.clone();
+        let ws = self.ws_client.handle();
 
         seed_token_meta_from_live_instruments(
             self.clock.get_time_ns(),
@@ -105,7 +226,14 @@ impl PolymarketDataClient {
                 tokio::select! {
                     maybe_msg = rx.recv() => {
                         match maybe_msg {
-                            Some(msg) => handle_ws_message(msg, &ctx),
+                            Some(msg) => {
+                                handle_ws_message_with_recovery(
+                                    msg,
+                                    &ctx,
+                                    &book_recovery,
+                                    ws.recovery_now(),
+                                );
+                            }
                             None => {
                                 log::debug!("WebSocket message channel closed");
                                 break;
@@ -122,6 +250,347 @@ impl PolymarketDataClient {
             log::debug!("Polymarket message handler ended");
         });
 
+        self.tasks.push(handle);
+    }
+
+    fn spawn_book_recovery_task(&mut self) {
+        let cancellation = self.cancellation_token.clone();
+        let recovery = self.book_recovery.clone();
+        let ws = self.ws_client.handle();
+        let clob = self.clob_public_client.clone();
+        let reconnect_backoffs =
+            normalized_reconnect_backoffs(&self.config.book_recovery_reconnect_backoff_secs);
+        let rest_poll_interval = std::time::Duration::from_secs(
+            self.config.book_recovery_rest_poll_interval_secs.max(1),
+        );
+        let rest_error_max = std::time::Duration::from_secs(
+            self.config.book_recovery_rest_poll_error_max_secs.max(1),
+        );
+
+        let handle = get_runtime().spawn(async move {
+            let mut interval = nautilus_common::live::dst::time::interval(
+                std::time::Duration::from_millis(100),
+            );
+            interval.set_missed_tick_behavior(
+                nautilus_common::live::dst::time::MissedTickBehavior::Skip,
+            );
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => break,
+                    _ = interval.tick() => {
+                        let actions = recovery.poll_timeouts(ws.recovery_now());
+                        let mut reconnects = AHashMap::<u64, Vec<_>>::new();
+                        let mut rest_fallbacks = AHashMap::<u64, Vec<_>>::new();
+                        for action in actions {
+                            match action {
+                                LiveBookRecoveryAction::ReconnectShard(failure) => {
+                                    reconnects.entry(failure.key.shard_id).or_default().push(failure);
+                                }
+                                LiveBookRecoveryAction::RestFallback(failure) => {
+                                    rest_fallbacks
+                                        .entry(failure.key.shard_id)
+                                        .or_default()
+                                        .push(failure);
+                                }
+                                LiveBookRecoveryAction::Quarantined(failure) => {
+                                    log::error!(
+                                        "book_recovery_quarantined asset_id={} recovery_epoch={}: {}",
+                                        failure.key.asset_id,
+                                        failure.key.recovery_epoch,
+                                        failure.reason,
+                                    );
+                                }
+                                LiveBookRecoveryAction::Cancelled(failure) => {
+                                    log::debug!(
+                                        "book_recovery_cancelled asset_id={} recovery_epoch={}: {}",
+                                        failure.key.asset_id,
+                                        failure.key.recovery_epoch,
+                                        failure.reason,
+                                    );
+                                }
+                            }
+                        }
+
+                        let mut reconnects = reconnects.into_iter().collect::<Vec<_>>();
+                        reconnects.sort_by_key(|(shard_id, _)| *shard_id);
+                        for (shard_id, mut failures) in reconnects {
+                            failures.sort_by_key(|failure| failure.key.asset_id);
+                            let ws = ws.clone();
+                            let cancellation = cancellation.clone();
+                            let reconnect_backoffs = reconnect_backoffs.clone();
+                            let recovery = recovery.clone();
+                            let mut terminal_rx = recovery.subscribe_terminal();
+                            nautilus_common::live::dst::task::spawn(async move {
+                                let first_deadline = failures
+                                    .iter()
+                                    .filter_map(|failure| match recovery
+                                        .status(failure.key.asset_id.as_str())
+                                    {
+                                        Some(LiveBookRecoveryStatus::Backoff { retry_at }) => {
+                                            Some(retry_at)
+                                        }
+                                        _ => None,
+                                    })
+                                    .max()
+                                    .unwrap_or_else(|| ws.recovery_now());
+                                let mut retry = ReconnectRetryState::new(
+                                    reconnect_backoffs,
+                                    first_deadline,
+                                );
+
+                                loop {
+                                    let has_active_failure = failures.iter().any(|failure| {
+                                        matches!(
+                                            current_epoch_status(
+                                                &recovery,
+                                                failure.key.asset_id.as_str(),
+                                                failure.key.recovery_epoch,
+                                            ),
+                                            Some(LiveBookRecoveryStatus::Backoff { .. })
+                                        )
+                                    });
+                                    if !has_active_failure {
+                                        return;
+                                    }
+                                    let delay = retry.deadline.saturating_sub(ws.recovery_now());
+                                    match wait_for_recovery_retry(
+                                        &cancellation,
+                                        &mut terminal_rx,
+                                        delay,
+                                    )
+                                    .await
+                                    {
+                                        RecoveryRetryWake::Stop => return,
+                                        RecoveryRetryWake::StateChanged => continue,
+                                        RecoveryRetryWake::Deadline => {}
+                                    }
+                                    if cancellation.is_cancelled() {
+                                        return;
+                                    }
+                                    if !failures.iter().any(|failure| {
+                                        matches!(
+                                            current_epoch_status(
+                                                &recovery,
+                                                failure.key.asset_id.as_str(),
+                                                failure.key.recovery_epoch,
+                                            ),
+                                            Some(LiveBookRecoveryStatus::Backoff { .. })
+                                        )
+                                    }) {
+                                        return;
+                                    }
+                                    match ws.reconnect_shard(shard_id).await {
+                                        Ok(()) => return,
+                                        Err(e) => {
+                                            retry.advance_after_failure(ws.recovery_now());
+                                            log::warn!(
+                                                "book_recovery_reconnect_failed shard_id={shard_id} attempt={}: {e}",
+                                                retry.attempt_number(),
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                        }
+
+                        let mut rest_fallbacks = rest_fallbacks.into_iter().collect::<Vec<_>>();
+                        rest_fallbacks.sort_by_key(|(shard_id, _)| *shard_id);
+                        for (shard_id, mut failures) in rest_fallbacks {
+                            failures.sort_by_key(|failure| failure.key.asset_id);
+                            let ws = ws.clone();
+                            let clob = clob.clone();
+                            let cancellation = cancellation.clone();
+                            let recovery = recovery.clone();
+                            let mut terminal_rx = recovery.subscribe_terminal();
+                            nautilus_common::live::dst::task::spawn(async move {
+                                let now = ws.recovery_now();
+                                let mut polls = failures
+                                    .iter()
+                                    .map(|failure| {
+                                        (
+                                            failure.key.asset_id,
+                                            RestAssetPollState::new(
+                                                failure.key.recovery_epoch,
+                                                now,
+                                                rest_poll_interval,
+                                            ),
+                                        )
+                                    })
+                                    .collect::<AHashMap<_, _>>();
+                                loop {
+                                    if cancellation.is_cancelled() {
+                                        return;
+                                    }
+                                    let now = ws.recovery_now();
+                                    polls.retain(|asset_id, poll| {
+                                        match current_epoch_status(
+                                            &recovery,
+                                            asset_id.as_str(),
+                                            poll.recovery_epoch,
+                                        ) {
+                                            Some(
+                                                LiveBookRecoveryStatus::AwaitingRest
+                                                | LiveBookRecoveryStatus::AwaitingWebSocketAfterRest,
+                                            ) => true,
+                                            Some(LiveBookRecoveryStatus::AwaitingCommit {
+                                                source: LiveBookRecoverySource::Rest,
+                                                ..
+                                            }) => {
+                                                if poll.next_poll_at <= now {
+                                                    poll.next_poll_at =
+                                                        now.saturating_add(rest_poll_interval);
+                                                }
+                                                true
+                                            }
+                                            _ => false,
+                                        }
+                                    });
+                                    if polls.is_empty() {
+                                        return;
+                                    }
+
+                                    let mut asset_ids = polls
+                                        .iter()
+                                        .filter_map(|(asset_id, poll)| {
+                                            (poll.next_poll_at <= now
+                                                && matches!(
+                                                    current_epoch_status(
+                                                        &recovery,
+                                                        asset_id.as_str(),
+                                                        poll.recovery_epoch,
+                                                    ),
+                                                    Some(
+                                                        LiveBookRecoveryStatus::AwaitingRest
+                                                            | LiveBookRecoveryStatus::AwaitingWebSocketAfterRest
+                                                    )
+                                                ))
+                                            .then_some(asset_id.as_str().to_string())
+                                        })
+                                        .collect::<Vec<_>>();
+                                    asset_ids.sort_unstable();
+                                    if asset_ids.is_empty() {
+                                        let deadline = polls
+                                            .values()
+                                            .map(|poll| poll.next_poll_at)
+                                            .min()
+                                            .unwrap_or(now);
+                                        let delay = deadline.saturating_sub(now);
+                                        if matches!(
+                                            wait_for_recovery_retry(
+                                            &cancellation,
+                                            &mut terminal_rx,
+                                            delay,
+                                            )
+                                            .await,
+                                            RecoveryRetryWake::Stop
+                                        )
+                                        {
+                                            return;
+                                        }
+                                        continue;
+                                    }
+
+                                    let refs = asset_ids.iter().map(String::as_str).collect::<Vec<_>>();
+                                    match clob.get_books(&refs).await {
+                                        Ok(books) => {
+                                            let snapshots = books
+                                                .into_iter()
+                                                .map(|book| PolymarketBookSnapshot {
+                                                    market: ustr::Ustr::from(book.market.as_str()),
+                                                    asset_id: ustr::Ustr::from(book.asset_id.as_str()),
+                                                    bids: book
+                                                        .bids
+                                                        .into_iter()
+                                                        .map(|level| PolymarketBookLevel {
+                                                            price: level.price,
+                                                            size: level.size,
+                                                        })
+                                                        .collect(),
+                                                    asks: book
+                                                        .asks
+                                                        .into_iter()
+                                                        .map(|level| PolymarketBookLevel {
+                                                            price: level.price,
+                                                            size: level.size,
+                                                        })
+                                                        .collect(),
+                                                    timestamp: book.timestamp,
+                                                    hash: Some(book.hash),
+                                                })
+                                                .collect();
+                                            let outcomes = ws.submit_recovery_snapshots(snapshots).await;
+                                            let mut returned_assets = ahash::AHashSet::new();
+                                            let completed_at = ws.recovery_now();
+                                            for outcome in outcomes {
+                                                let asset_id = outcome.asset_id();
+                                                returned_assets.insert(asset_id);
+                                                match outcome {
+                                                    RecoverySnapshotSubmissionOutcome::Submitted(asset_id) => {
+                                                        if let Some(poll) = polls.get_mut(&asset_id) {
+                                                            poll.mark_success(
+                                                                completed_at,
+                                                                rest_poll_interval,
+                                                            );
+                                                        }
+                                                        log::debug!(
+                                                            "book_recovery_rest_submitted shard_id={shard_id} asset_id={asset_id}"
+                                                        );
+                                                    }
+                                                    RecoverySnapshotSubmissionOutcome::Skipped(asset_id) => {
+                                                        if let Some(poll) = polls.get_mut(&asset_id) {
+                                                            poll.mark_success(
+                                                                completed_at,
+                                                                rest_poll_interval,
+                                                            );
+                                                        }
+                                                        log::debug!(
+                                                            "REST recovery snapshot lost WS takeover race shard_id={shard_id} asset_id={asset_id}"
+                                                        );
+                                                    }
+                                                    RecoverySnapshotSubmissionOutcome::Failed { asset_id, error: e } => {
+                                                        if let Some(poll) = polls.get_mut(&asset_id) {
+                                                            poll.mark_error(completed_at, rest_error_max);
+                                                        }
+                                                        log::warn!(
+                                                            "book_recovery_rest_submit_failed shard_id={shard_id} asset_id={asset_id}: {e}"
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            for asset_id in &asset_ids {
+                                                let asset_id = ustr::Ustr::from(asset_id.as_str());
+                                                if !returned_assets.contains(&asset_id) {
+                                                    if let Some(poll) = polls.get_mut(&asset_id) {
+                                                        poll.mark_error(completed_at, rest_error_max);
+                                                    }
+                                                    log::warn!(
+                                                        "book_recovery_rest_missing shard_id={shard_id} asset_id={asset_id}"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            log::warn!(
+                                                "book_recovery_rest_failed shard_id={shard_id}: {e}"
+                                            );
+                                            let completed_at = ws.recovery_now();
+                                            for asset_id in &asset_ids {
+                                                if let Some(poll) =
+                                                    polls.get_mut(&ustr::Ustr::from(asset_id.as_str()))
+                                                {
+                                                    poll.mark_error(completed_at, rest_error_max);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        });
         self.tasks.push(handle);
     }
 
@@ -307,6 +776,9 @@ impl PolymarketDataClient {
         // Stop the WS handler path even when reset is called without a graceful disconnect.
         self.ws_client.abort();
         self.ws_client.clear_reconnect_state();
+        self.ws_client
+            .configure_book_recovery(live_book_recovery_config(&self.config));
+        self.book_recovery = self.ws_client.book_recovery();
         self.rtds_feed.abort();
         self.resolve_poll_watchlist.store(AHashMap::new());
         self.clear_position_event_subscription();
@@ -375,6 +847,7 @@ impl PolymarketDataClient {
             .ok_or_else(|| anyhow::anyhow!("WS message receiver not available after connect"))?;
 
         self.spawn_message_handler(rx);
+        self.spawn_book_recovery_task();
         self.spawn_instrument_refresh_task();
         self.spawn_resolve_poll_task();
 
@@ -1349,5 +1822,105 @@ mod tests {
         );
 
         sandbox.client.stop().expect("sandbox client should stop");
+    }
+
+    #[rstest]
+    fn reconnect_backoff_defaults_keep_full_normalized_schedule() {
+        assert_eq!(
+            normalized_reconnect_backoffs(&[]),
+            [30, 60, 120, 240, 600].map(Duration::from_secs),
+        );
+        assert_eq!(
+            normalized_reconnect_backoffs(&[120, 0, 60, 60]),
+            [1, 60, 120].map(Duration::from_secs),
+        );
+    }
+
+    #[rstest]
+    fn reconnect_retry_state_caps_at_final_delay_without_exhausting() {
+        let backoffs = normalized_reconnect_backoffs(&[]);
+        let mut retry = ReconnectRetryState::new(backoffs, Duration::from_secs(30));
+
+        assert_eq!(retry.deadline, Duration::from_secs(30));
+        retry.advance_after_failure(Duration::from_secs(30));
+        assert_eq!(retry.deadline, Duration::from_secs(90));
+        retry.advance_after_failure(Duration::from_secs(90));
+        assert_eq!(retry.deadline, Duration::from_secs(210));
+        retry.advance_after_failure(Duration::from_secs(210));
+        assert_eq!(retry.deadline, Duration::from_secs(450));
+        retry.advance_after_failure(Duration::from_secs(450));
+        assert_eq!(retry.deadline, Duration::from_secs(1_050));
+        retry.advance_after_failure(Duration::from_secs(1_050));
+        assert_eq!(retry.deadline, Duration::from_secs(1_650));
+        retry.advance_after_failure(Duration::from_secs(1_650));
+        assert_eq!(retry.deadline, Duration::from_secs(2_250));
+        assert_eq!(retry.attempt_number(), 6);
+    }
+
+    #[rstest]
+    fn rest_error_backoff_doubles_from_five_seconds_and_caps_at_sixty() {
+        let maximum = Duration::from_secs(60);
+        let mut backoff = Duration::from_secs(5);
+        let mut observed = Vec::new();
+        for _ in 0..5 {
+            backoff = advance_rest_error_backoff(backoff, maximum);
+            observed.push(backoff.as_secs());
+        }
+
+        assert_eq!(observed, [10, 20, 40, 60, 60]);
+    }
+
+    #[rstest]
+    fn rest_poll_deadlines_advance_independently_and_success_resets_backoff() {
+        let poll_interval = Duration::from_secs(5);
+        let maximum = Duration::from_secs(60);
+        let mut healthy = RestAssetPollState::new(1, Duration::ZERO, poll_interval);
+        let mut failing = RestAssetPollState::new(2, Duration::ZERO, poll_interval);
+
+        healthy.mark_success(Duration::from_secs(1), poll_interval);
+        failing.mark_error(Duration::from_secs(1), maximum);
+        assert_eq!(healthy.next_poll_at, Duration::from_secs(6));
+        assert_eq!(healthy.error_backoff, Duration::from_secs(5));
+        assert_eq!(failing.next_poll_at, Duration::from_secs(6));
+        assert_eq!(failing.error_backoff, Duration::from_secs(10));
+
+        failing.mark_error(Duration::from_secs(6), maximum);
+        healthy.mark_success(Duration::from_secs(6), poll_interval);
+        assert_eq!(healthy.next_poll_at, Duration::from_secs(11));
+        assert_eq!(failing.next_poll_at, Duration::from_secs(16));
+        assert_eq!(failing.error_backoff, Duration::from_secs(20));
+
+        failing.mark_success(Duration::from_secs(16), poll_interval);
+        assert_eq!(failing.next_poll_at, Duration::from_secs(21));
+        assert_eq!(failing.error_backoff, Duration::from_secs(5));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn recovery_terminal_wakes_long_retry_sleep() {
+        let recovery = LiveBookRecovery::default();
+        let key = recovery
+            .begin(vec!["token-a".to_string()], 1, 0, 0, Duration::ZERO)
+            .into_iter()
+            .next()
+            .expect("recovery key");
+        let mut terminal_rx = recovery.subscribe_terminal();
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let waiter = tokio::spawn(async move {
+            wait_for_recovery_retry(&cancellation, &mut terminal_rx, Duration::from_secs(600)).await
+        });
+
+        assert!(
+            recovery
+                .cancel(&key, "Final subscription owner released asset")
+                .is_some()
+        );
+        let wake = nautilus_common::live::dst::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("terminal must wake retry task")
+            .expect("retry waiter task");
+
+        assert_eq!(wake, RecoveryRetryWake::StateChanged);
+        assert!(current_epoch_status(&recovery, "token-a", key.recovery_epoch).is_none());
     }
 }

@@ -425,6 +425,12 @@ impl AsyncRunner {
             DataEvent::Data(data) => {
                 msgbus::send_data(MessagingSwitchboard::data_engine_process_data(), data);
             }
+            DataEvent::BookRecovery(batch) => {
+                msgbus::send_book_recovery(
+                    MessagingSwitchboard::data_engine_process_book_recovery(),
+                    batch,
+                );
+            }
             DataEvent::Instrument(data) => {
                 msgbus::send_any(MessagingSwitchboard::data_engine_process(), &data);
             }

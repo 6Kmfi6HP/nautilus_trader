@@ -29,7 +29,7 @@
 
 use std::sync::{
     Arc, Mutex as StdMutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use ahash::{AHashMap, AHashSet};
@@ -39,7 +39,8 @@ use ustr::Ustr;
 
 use super::{
     client::{PolymarketWebSocketClient, WsSubscriptionHandle},
-    messages::PolymarketWsMessage,
+    messages::{PolymarketBookSnapshot, PolymarketWsMessage},
+    recovery::{LiveBookRecovery, LiveBookRecoveryConfig, LiveBookRecoveryTerminal},
 };
 use crate::common::consts::WS_DEFAULT_SUBSCRIPTIONS;
 
@@ -71,6 +72,9 @@ struct PoolInner {
     wire_mutex: tokio::sync::Mutex<()>,
     // Coalesces concurrent refresh intent before taking the wire lock.
     refresh_state: tokio::sync::Mutex<RefreshBatchState>,
+    recovery: StdMutex<LiveBookRecovery>,
+    recovery_origin: nautilus_common::live::dst::time::Instant,
+    terminal_listener_started: AtomicBool,
     // Never locked across an await, so routing futures stay `Send`.
     state: StdMutex<PoolState>,
     out_tx: StdMutex<Option<tokio::sync::mpsc::UnboundedSender<PolymarketWsMessage>>>,
@@ -88,13 +92,34 @@ struct PoolState {
 #[derive(Debug, Default)]
 struct RefreshBatchState {
     pending: AHashSet<String>,
-    in_flight: AHashSet<String>,
+    wire_in_flight: AHashSet<String>,
+    active_recoveries: AHashMap<String, u64>,
     waiters: Vec<tokio::sync::oneshot::Sender<Result<(), SharedRefreshError>>>,
     draining: bool,
 }
 
 #[derive(Clone, Debug)]
 struct SharedRefreshError(Arc<anyhow::Error>);
+
+#[derive(Debug)]
+pub(crate) enum RecoverySnapshotSubmissionOutcome {
+    Submitted(Ustr),
+    Skipped(Ustr),
+    Failed {
+        asset_id: Ustr,
+        error: anyhow::Error,
+    },
+}
+
+impl RecoverySnapshotSubmissionOutcome {
+    pub(crate) fn asset_id(&self) -> Ustr {
+        match self {
+            Self::Submitted(asset_id) | Self::Skipped(asset_id) | Self::Failed { asset_id, .. } => {
+                *asset_id
+            }
+        }
+    }
+}
 
 impl std::fmt::Display for SharedRefreshError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -188,6 +213,27 @@ impl PolymarketMarketConnectionPool {
         PolymarketMarketPoolHandle {
             inner: Arc::clone(&self.inner),
         }
+    }
+
+    pub(crate) fn configure_book_recovery(&self, config: LiveBookRecoveryConfig) {
+        assert!(
+            self.inner
+                .state
+                .lock()
+                .expect("pool state mutex poisoned")
+                .shards
+                .is_empty(),
+            "book recovery must be configured before market shards connect",
+        );
+        *self
+            .inner
+            .recovery
+            .lock()
+            .expect("pool recovery mutex poisoned") = LiveBookRecovery::new(config);
+    }
+
+    pub(crate) fn book_recovery(&self) -> LiveBookRecovery {
+        self.inner.book_recovery()
     }
 
     /// Opens the primary shard and prepares the merged message stream.
@@ -396,6 +442,7 @@ impl PolymarketMarketPoolHandle {
     ///
     /// Returns an error when an asset is not currently assigned or a command cannot be sent.
     pub async fn refresh_market(&self, asset_ids: Vec<String>) -> anyhow::Result<()> {
+        self.inner.ensure_terminal_listener();
         {
             let state = self.inner.state.lock().expect("pool state mutex poisoned");
             for asset_id in &asset_ids {
@@ -411,7 +458,9 @@ impl PolymarketMarketPoolHandle {
         let should_drain = {
             let mut refresh = self.inner.refresh_state.lock().await;
             for asset_id in asset_ids {
-                if !refresh.in_flight.contains(&asset_id) {
+                if !refresh.wire_in_flight.contains(&asset_id)
+                    && !refresh.active_recoveries.contains_key(&asset_id)
+                {
                     refresh.pending.insert(asset_id);
                 }
             }
@@ -435,6 +484,64 @@ impl PolymarketMarketPoolHandle {
             .map_err(|error| anyhow::anyhow!("Refresh batch closed: {error}"))?
             .map_err(anyhow::Error::new)
     }
+
+    pub(crate) fn recovery_now(&self) -> std::time::Duration {
+        self.inner.recovery_origin.elapsed()
+    }
+
+    pub(crate) async fn reconnect_shard(&self, shard_id: u64) -> anyhow::Result<()> {
+        self.inner.reconnect_shard(shard_id).await
+    }
+
+    pub(crate) async fn submit_recovery_snapshots(
+        &self,
+        mut snapshots: Vec<PolymarketBookSnapshot>,
+    ) -> Vec<RecoverySnapshotSubmissionOutcome> {
+        snapshots.sort_by_key(|snapshot| snapshot.asset_id);
+        let mut outcomes = Vec::with_capacity(snapshots.len());
+        for snapshot in snapshots {
+            let asset_id = snapshot.asset_id;
+            if !matches!(
+                self.inner.book_recovery().status(asset_id.as_str()),
+                Some(
+                    super::recovery::LiveBookRecoveryStatus::AwaitingRest
+                        | super::recovery::LiveBookRecoveryStatus::AwaitingWebSocketAfterRest
+                )
+            ) {
+                outcomes.push(RecoverySnapshotSubmissionOutcome::Skipped(asset_id));
+                continue;
+            }
+            let handle = {
+                let state = self.inner.state.lock().expect("pool state mutex poisoned");
+                state
+                    .assignments
+                    .get(&asset_id)
+                    .copied()
+                    .and_then(|pool_shard_id| {
+                        state
+                            .shards
+                            .get(&pool_shard_id)
+                            .map(|shard| shard.handle.clone())
+                    })
+            };
+            let Some(handle) = handle else {
+                outcomes.push(RecoverySnapshotSubmissionOutcome::Failed {
+                    asset_id,
+                    error: anyhow::anyhow!(
+                        "Recovery snapshot asset is unassigned or shard is missing"
+                    ),
+                });
+                continue;
+            };
+            match handle.recovery_snapshot(snapshot).await {
+                Ok(()) => outcomes.push(RecoverySnapshotSubmissionOutcome::Submitted(asset_id)),
+                Err(e) => {
+                    outcomes.push(RecoverySnapshotSubmissionOutcome::Failed { asset_id, error: e });
+                }
+            }
+        }
+        outcomes
+    }
 }
 
 impl PoolInner {
@@ -454,24 +561,37 @@ impl PoolInner {
                     return;
                 }
                 let ids = refresh.pending.drain().collect::<Vec<_>>();
-                refresh.in_flight.extend(ids.iter().cloned());
+                refresh.wire_in_flight.extend(ids.iter().cloned());
                 ids
             };
             ids.sort_unstable();
 
-            let result = self.send_refresh_batch(ids).await;
+            let result = self.send_refresh_batch(ids.clone()).await;
             let mut refresh = self.refresh_state.lock().await;
-            refresh.in_flight.clear();
-            if let Err(error) = result {
+            if let Err(e) = result {
+                let recovery = self.book_recovery();
+                for id in ids {
+                    refresh.wire_in_flight.remove(&id);
+                    if let Some((key, _)) = recovery.current_state(&id) {
+                        refresh.active_recoveries.insert(id, key.recovery_epoch);
+                    }
+                }
                 refresh.pending.clear();
                 refresh.draining = false;
                 let waiters = std::mem::take(&mut refresh.waiters);
                 drop(refresh);
-                let shared_error = SharedRefreshError(Arc::new(error));
+                let shared_error = SharedRefreshError(Arc::new(e));
                 for waiter in waiters {
                     let _ = waiter.send(Err(shared_error.clone()));
                 }
                 return;
+            }
+            let recovery = self.book_recovery();
+            for id in ids {
+                refresh.wire_in_flight.remove(&id);
+                if let Some((key, _)) = recovery.current_state(&id) {
+                    refresh.active_recoveries.insert(id, key.recovery_epoch);
+                }
             }
         }
     }
@@ -516,6 +636,9 @@ impl PoolInner {
             max_subscriptions,
             wire_mutex: tokio::sync::Mutex::new(()),
             refresh_state: tokio::sync::Mutex::new(RefreshBatchState::default()),
+            recovery: StdMutex::new(LiveBookRecovery::default()),
+            recovery_origin: nautilus_common::live::dst::time::Instant::now(),
+            terminal_listener_started: AtomicBool::new(false),
             state: StdMutex::new(PoolState::new()),
             out_tx: StdMutex::new(None),
             out_rx: StdMutex::new(None),
@@ -539,7 +662,10 @@ impl PoolInner {
             }
         }
 
-        for (shard_id, ids) in by_shard {
+        let mut by_shard = by_shard.into_iter().collect::<Vec<_>>();
+        by_shard.sort_by_key(|(shard_id, _)| *shard_id);
+        for (shard_id, mut ids) in by_shard {
+            ids.sort_unstable();
             let handle = self
                 .state
                 .lock()
@@ -575,8 +701,26 @@ impl PoolInner {
     async fn unsubscribe_one(&self, asset_id: String) -> anyhow::Result<()> {
         let token = Ustr::from(asset_id.as_str());
 
-        match self.release(token) {
-            ReleaseOutcome::NotOwned => Ok(()),
+        let outcome = self.release(token);
+        if matches!(outcome, ReleaseOutcome::NotOwned) {
+            return Ok(());
+        }
+        let recovery = self.book_recovery();
+        let mut terminal_rx = recovery.subscribe_terminal();
+        let cancelled =
+            recovery.cancel_current(token.as_str(), "Final subscription owner released asset");
+        {
+            let mut refresh = self.refresh_state.lock().await;
+            refresh.pending.remove(token.as_str());
+            refresh.wire_in_flight.remove(token.as_str());
+            refresh.active_recoveries.remove(token.as_str());
+        }
+        if let Some(failure) = cancelled {
+            Self::wait_for_recovery_terminal(&recovery, &failure.key, &mut terminal_rx).await;
+        }
+
+        match outcome {
+            ReleaseOutcome::NotOwned => unreachable!("handled above"),
             ReleaseOutcome::Unsubscribe(handle) => handle.unsubscribe_market(vec![asset_id]).await,
             ReleaseOutcome::CloseShard(shard) => {
                 // Disconnect drops the shard's subscriptions; no unsubscribe send needed.
@@ -646,8 +790,16 @@ impl PoolInner {
             anyhow::bail!("Market connection pool is closed");
         }
 
+        let id = if is_primary {
+            PRIMARY_SHARD_ID
+        } else {
+            let mut state = self.state.lock().expect("pool state mutex poisoned");
+            let id = state.next_shard_id;
+            state.next_shard_id += 1;
+            id
+        };
         let subscribe_new_markets = is_primary && self.subscribe_new_markets;
-        let mut client = self.market_client(subscribe_new_markets);
+        let mut client = self.market_client(subscribe_new_markets, id, Arc::new(AtomicU64::new(0)));
         client.connect().await?;
 
         let handle = client.clone_subscription_handle();
@@ -657,13 +809,6 @@ impl PoolInner {
         let forwarder = self.spawn_forwarder(rx);
 
         let mut state = self.state.lock().expect("pool state mutex poisoned");
-        let id = if is_primary {
-            PRIMARY_SHARD_ID
-        } else {
-            let id = state.next_shard_id;
-            state.next_shard_id += 1;
-            id
-        };
         state.shards.insert(
             id,
             ShardEntry {
@@ -679,13 +824,220 @@ impl PoolInner {
         Ok(id)
     }
 
-    fn market_client(&self, subscribe_new_markets: bool) -> PolymarketWebSocketClient {
-        PolymarketWebSocketClient::new_market_with_proxy(
+    fn market_client(
+        &self,
+        subscribe_new_markets: bool,
+        shard_id: usize,
+        connection_epoch: Arc<AtomicU64>,
+    ) -> PolymarketWebSocketClient {
+        let mut client = PolymarketWebSocketClient::new_market_with_proxy(
             self.base_url.clone(),
             subscribe_new_markets,
             self.transport_backend,
             self.proxy_url.clone(),
-        )
+        );
+        client.configure_recovery(
+            shard_id as u64,
+            connection_epoch,
+            self.book_recovery(),
+            self.recovery_origin,
+        );
+        client
+    }
+
+    fn book_recovery(&self) -> LiveBookRecovery {
+        self.recovery
+            .lock()
+            .expect("pool recovery mutex poisoned")
+            .clone()
+    }
+
+    async fn wait_for_recovery_terminal(
+        recovery: &LiveBookRecovery,
+        key: &super::recovery::LiveBookRecoveryKey,
+        terminal_rx: &mut tokio::sync::broadcast::Receiver<LiveBookRecoveryTerminal>,
+    ) {
+        loop {
+            if recovery
+                .current_state(key.asset_id.as_str())
+                .is_none_or(|(current, _)| current.recovery_epoch != key.recovery_epoch)
+            {
+                return;
+            }
+            match terminal_rx.recv().await {
+                Ok(LiveBookRecoveryTerminal::Applied(current))
+                    if current.recovery_epoch == key.recovery_epoch => {}
+                Ok(LiveBookRecoveryTerminal::Failed(failure))
+                    if failure.key.recovery_epoch == key.recovery_epoch => {}
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    }
+
+    fn ensure_terminal_listener(self: &Arc<Self>) {
+        if self.terminal_listener_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut terminal_rx = self.book_recovery().subscribe_terminal();
+        let inner = Arc::downgrade(self);
+        get_runtime().spawn(async move {
+            loop {
+                let terminal = match terminal_rx.recv().await {
+                    Ok(LiveBookRecoveryTerminal::Applied(key)) => Some(key),
+                    Ok(LiveBookRecoveryTerminal::Failed(failure)) => Some(failure.key),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let Some(inner) = inner.upgrade() else {
+                            break;
+                        };
+                        inner.reconcile_refresh_terminals().await;
+                        None
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                if let Some(key) = terminal {
+                    let Some(inner) = inner.upgrade() else {
+                        break;
+                    };
+                    inner.reconcile_refresh_terminal(&key).await;
+                }
+            }
+            if let Some(inner) = inner.upgrade() {
+                inner
+                    .terminal_listener_started
+                    .store(false, Ordering::Release);
+            }
+        });
+    }
+
+    async fn reconcile_refresh_terminal(&self, key: &super::recovery::LiveBookRecoveryKey) {
+        let recovery = self.book_recovery();
+        let mut refresh = self.refresh_state.lock().await;
+        if refresh.active_recoveries.get(key.asset_id.as_str()) != Some(&key.recovery_epoch) {
+            return;
+        }
+        if recovery
+            .current_state(key.asset_id.as_str())
+            .is_none_or(|(current, _)| current.recovery_epoch != key.recovery_epoch)
+        {
+            refresh.active_recoveries.remove(key.asset_id.as_str());
+        }
+    }
+
+    async fn reconcile_refresh_terminals(&self) {
+        let recovery = self.book_recovery();
+        self.refresh_state
+            .lock()
+            .await
+            .active_recoveries
+            .retain(|asset_id, recovery_epoch| {
+                recovery
+                    .current_state(asset_id)
+                    .is_some_and(|(key, _)| key.recovery_epoch == *recovery_epoch)
+            });
+    }
+
+    async fn reconnect_shard(&self, shard_id: u64) -> anyhow::Result<()> {
+        let _wire = self.wire_mutex.lock().await;
+        let pool_shard_id = usize::try_from(shard_id)
+            .map_err(|_| anyhow::anyhow!("Invalid market shard ID {shard_id}"))?;
+        let (mut asset_ids, owned, previous_connection_epoch) = {
+            let state = self.state.lock().expect("pool state mutex poisoned");
+            let old = state
+                .shards
+                .get(&pool_shard_id)
+                .ok_or_else(|| anyhow::anyhow!("Market shard {shard_id} is not connected"))?;
+            let asset_ids = state
+                .assignments
+                .iter()
+                .filter(|(_, owner)| **owner == pool_shard_id)
+                .map(|(asset_id, _)| asset_id.as_str().to_string())
+                .collect::<Vec<_>>();
+            (
+                asset_ids,
+                old.owned,
+                old.client.connection_epoch_state().load(Ordering::SeqCst),
+            )
+        };
+        asset_ids.sort_unstable();
+
+        let is_primary = pool_shard_id == PRIMARY_SHARD_ID;
+        let connection_epoch = Arc::new(AtomicU64::new(previous_connection_epoch));
+        let mut client = self.market_client(
+            is_primary && self.subscribe_new_markets,
+            pool_shard_id,
+            connection_epoch,
+        );
+        client.connect().await?;
+        let active_connection_epoch = client.connection_epoch_state().load(Ordering::SeqCst);
+        let barrier_ordinal = client.ingress_ordinal_state().load(Ordering::SeqCst);
+
+        let handle = client.clone_subscription_handle();
+        let Some(rx) = client.take_message_receiver() else {
+            let _ = client.disconnect().await;
+            anyhow::bail!("Market shard receiver unavailable after reconnect");
+        };
+        let forwarder = self.spawn_forwarder(rx);
+        let mut old = self
+            .state
+            .lock()
+            .expect("pool state mutex poisoned")
+            .shards
+            .insert(
+                pool_shard_id,
+                ShardEntry {
+                    client,
+                    handle: handle.clone(),
+                    forwarder: Some(forwarder),
+                    owned,
+                },
+            )
+            .expect("replacement target shard present");
+
+        let recovery = self.book_recovery();
+        let recovery_now = self.recovery_origin.elapsed();
+        let mut resumed = recovery.resume_after_reconnect(
+            shard_id,
+            active_connection_epoch,
+            barrier_ordinal,
+            recovery_now,
+        );
+        resumed.extend(recovery.begin(
+            asset_ids.clone(),
+            active_connection_epoch,
+            shard_id,
+            barrier_ordinal,
+            recovery_now,
+        ));
+        resumed.sort_by_key(|key| key.asset_id);
+        resumed.dedup_by_key(|key| key.asset_id);
+
+        if !resumed.is_empty()
+            && let Some(tx) = self
+                .out_tx
+                .lock()
+                .expect("pool out_tx mutex poisoned")
+                .as_ref()
+        {
+            let _ = tx.send(PolymarketWsMessage::BookRecoveryStarted(resumed));
+        }
+        let replacement_subscribe = async {
+            if !asset_ids.is_empty() {
+                handle.subscribe_market(asset_ids).await?;
+            }
+            if is_primary && self.subscribe_new_markets {
+                handle.subscribe_market(Vec::new()).await?;
+            }
+            anyhow::Ok(())
+        }
+        .await;
+        if let Some(forwarder) = old.forwarder.take() {
+            forwarder.abort();
+        }
+        if let Err(e) = old.client.disconnect().await {
+            log::debug!("Error disconnecting replaced market shard {shard_id}: {e}");
+        }
+        replacement_subscribe
     }
 
     fn spawn_forwarder(
@@ -791,11 +1143,38 @@ impl PolymarketMarketPoolHandle {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use PolymarketMarketPoolHandle as Handle;
+    use nautilus_common::messages::data::BookRecoveryCommitState;
     use rstest::rstest;
 
     use super::*;
-    use crate::websocket::handler::HandlerCommand;
+    use crate::websocket::{
+        handler::HandlerCommand,
+        messages::{MarketWsMessage, PolymarketBookLevel},
+        recovery::{
+            AcceptSnapshotResult, LiveBookRecoveryAck, LiveBookRecoverySource,
+            LiveBookRecoveryStatus, MarketIngress,
+        },
+    };
+
+    fn book_snapshot(asset_id: &str) -> PolymarketBookSnapshot {
+        PolymarketBookSnapshot {
+            market: Ustr::from("condition"),
+            asset_id: Ustr::from(asset_id),
+            bids: vec![PolymarketBookLevel {
+                price: "0.49".to_string(),
+                size: "10".to_string(),
+            }],
+            asks: vec![PolymarketBookLevel {
+                price: "0.51".to_string(),
+                size: "10".to_string(),
+            }],
+            timestamp: "1700000000000".to_string(),
+            hash: None,
+        }
+    }
 
     // Bare state with unconnected shards for pure capacity-accounting tests.
     fn state_with_shards(owned: &[usize]) -> PoolState {
@@ -837,8 +1216,12 @@ mod tests {
             17,
             Some(ProxyUrl::parse(PROXY_URL).unwrap()),
         );
-        let primary = pool.inner.market_client(true);
-        let secondary = pool.inner.market_client(false);
+        let primary = pool
+            .inner
+            .market_client(true, PRIMARY_SHARD_ID, Arc::new(AtomicU64::new(0)));
+        let secondary =
+            pool.inner
+                .market_client(false, PRIMARY_SHARD_ID + 1, Arc::new(AtomicU64::new(0)));
         let debug = format!("{pool:?}");
 
         assert_eq!(pool.inner.proxy_url.as_ref().unwrap().expose(), PROXY_URL);
@@ -1016,6 +1399,53 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
+    async fn duplicate_refresh_after_wire_completion_waits_for_replacement_snapshot() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
+        let handle = Handle::test_single_shard(tx, &["token-a"]);
+
+        let first = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.refresh_market(vec!["token-a".to_string()]).await }
+        });
+        let HandlerCommand::RefreshMarket { completion, .. } =
+            rx.recv().await.expect("first refresh command")
+        else {
+            panic!("expected RefreshMarket command");
+        };
+        let started = handle.inner.book_recovery().begin(
+            vec!["token-a".to_string()],
+            0,
+            PRIMARY_SHARD_ID as u64,
+            0,
+            Duration::ZERO,
+        );
+        assert_eq!(started.len(), 1);
+        completion.send(Ok(())).expect("complete first wire pair");
+        first.await.unwrap().expect("first refresh");
+
+        let duplicate = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.refresh_market(vec!["token-a".to_string()]).await }
+        });
+        nautilus_common::live::dst::time::timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                biased;
+                command = rx.recv() => {
+                    panic!(
+                        "refresh must remain in-flight until a replacement snapshot, received {command:?}"
+                    );
+                }
+                result = duplicate => {
+                    result.unwrap().expect("coalesced refresh intent");
+                }
+            }
+        })
+        .await
+        .expect("coalesced refresh intent did not complete");
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn failed_in_flight_batch_notifies_waiters_and_clears_later_pending_assets() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
         let handle = Handle::test_single_shard(tx, &["token-a", "token-b"]);
@@ -1161,6 +1591,297 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
         assert_eq!(handle.inner.subscription_count_for_test(), 0);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn recovery_snapshot_submission_continues_after_per_asset_failure() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
+        let handle = Handle::test_single_shard(tx, &["token-b"]);
+        let recovery = handle.inner.book_recovery();
+        let started = recovery.begin(
+            vec!["token-a".to_string(), "token-b".to_string()],
+            1,
+            PRIMARY_SHARD_ID as u64,
+            0,
+            Duration::ZERO,
+        );
+        assert_eq!(started.len(), 2);
+        let first_timeouts = recovery.poll_timeouts(Duration::from_secs(10));
+        assert_eq!(first_timeouts.len(), 2);
+        let resumed =
+            recovery.resume_after_reconnect(PRIMARY_SHARD_ID as u64, 2, 0, Duration::from_secs(11));
+        assert_eq!(resumed.len(), 2);
+        let second_timeouts = recovery.poll_timeouts(Duration::from_secs(21));
+        assert_eq!(second_timeouts.len(), 2);
+        assert!(matches!(
+            recovery.status("token-a"),
+            Some(LiveBookRecoveryStatus::AwaitingRest)
+        ));
+        assert!(matches!(
+            recovery.status("token-b"),
+            Some(LiveBookRecoveryStatus::AwaitingRest)
+        ));
+
+        let submission = tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                handle
+                    .submit_recovery_snapshots(vec![
+                        book_snapshot("token-b"),
+                        book_snapshot("token-a"),
+                    ])
+                    .await
+            }
+        });
+        let HandlerCommand::RecoverySnapshot {
+            snapshot,
+            completion,
+        } = rx.recv().await.expect("recovery snapshot command")
+        else {
+            panic!("expected RecoverySnapshot command");
+        };
+        assert_eq!(snapshot.asset_id, Ustr::from("token-b"));
+        completion.send(Ok(())).expect("complete recovery snapshot");
+
+        let outcomes = submission.await.expect("submission task");
+        assert_eq!(outcomes.len(), 2);
+        assert!(matches!(
+            &outcomes[0],
+            RecoverySnapshotSubmissionOutcome::Failed { asset_id, error }
+                if *asset_id == Ustr::from("token-a")
+                    && error.to_string().contains("unassigned")
+        ));
+        assert!(matches!(
+            outcomes[1],
+            RecoverySnapshotSubmissionOutcome::Submitted(asset_id)
+                if asset_id == Ustr::from("token-b")
+        ));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn unsubscribe_cancels_recovery_and_fences_pending_commit() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
+        let handle = Handle::test_single_shard(tx, &["token-a"]);
+        let recovery = handle.inner.book_recovery();
+        let started = recovery.begin(
+            vec!["token-a".to_string()],
+            1,
+            PRIMARY_SHARD_ID as u64,
+            0,
+            Duration::ZERO,
+        );
+        assert_eq!(started.len(), 1);
+        let AcceptSnapshotResult::Commit(batch) = recovery.accept_snapshot(
+            MarketIngress {
+                message: MarketWsMessage::Book(book_snapshot("token-a")),
+                shard_id: PRIMARY_SHARD_ID as u64,
+                connection_epoch: 1,
+                ingress_ordinal: 1,
+            },
+            Duration::ZERO,
+        ) else {
+            panic!("replacement snapshot should create a pending commit");
+        };
+        assert_eq!(
+            batch.commit_ticket.state(),
+            BookRecoveryCommitState::Pending
+        );
+        {
+            let mut refresh = handle.inner.refresh_state.lock().await;
+            refresh.pending.insert("token-a".to_string());
+            refresh.wire_in_flight.insert("token-a".to_string());
+            refresh
+                .active_recoveries
+                .insert("token-a".to_string(), started[0].recovery_epoch);
+        }
+
+        handle
+            .unsubscribe_market(vec!["token-a".to_string()])
+            .await
+            .expect("unsubscribe");
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(HandlerCommand::UnsubscribeMarket(ids)) if ids == ["token-a"]
+        ));
+        assert!(matches!(
+            recovery.status("token-a"),
+            Some(LiveBookRecoveryStatus::Cancelled { .. })
+        ));
+        assert_eq!(
+            batch.commit_ticket.try_claim(),
+            Err(BookRecoveryCommitState::Cancelled)
+        );
+        let refresh = handle.inner.refresh_state.lock().await;
+        assert!(!refresh.pending.contains("token-a"));
+        assert!(!refresh.wire_in_flight.contains("token-a"));
+        assert!(!refresh.active_recoveries.contains_key("token-a"));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn unsubscribe_waits_for_claimed_recovery_commit_terminal_before_wire_send() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
+        let handle = Handle::test_single_shard(tx, &["token-a"]);
+        let recovery = handle.inner.book_recovery();
+        let started = recovery.begin(
+            vec!["token-a".to_string()],
+            1,
+            PRIMARY_SHARD_ID as u64,
+            0,
+            Duration::ZERO,
+        );
+        assert_eq!(started.len(), 1);
+        let AcceptSnapshotResult::Commit(batch) = recovery.accept_snapshot(
+            MarketIngress {
+                message: MarketWsMessage::Book(book_snapshot("token-a")),
+                shard_id: PRIMARY_SHARD_ID as u64,
+                connection_epoch: 1,
+                ingress_ordinal: 1,
+            },
+            Duration::ZERO,
+        ) else {
+            panic!("replacement snapshot should create a pending commit");
+        };
+        batch
+            .commit_ticket
+            .try_claim()
+            .expect("data engine claims recovery commit");
+
+        let unsubscribe = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.unsubscribe_market(vec!["token-a".to_string()]).await }
+        });
+        nautilus_common::live::dst::task::yield_now().await;
+        assert!(
+            rx.try_recv().is_err(),
+            "wire unsubscribe must wait for claimed recovery commit"
+        );
+        assert!(recovery.current_state("token-a").is_some());
+
+        batch
+            .commit_ticket
+            .complete_applied()
+            .expect("claimed commit applies");
+        assert!(matches!(
+            recovery.acknowledge(
+                &batch.key,
+                batch.snapshot.ingress_ordinal,
+                LiveBookRecoverySource::WebSocket,
+                Duration::from_secs(1),
+            ),
+            Some(LiveBookRecoveryAck::Discarded(_))
+        ));
+
+        nautilus_common::live::dst::time::timeout(Duration::from_secs(1), unsubscribe)
+            .await
+            .expect("unsubscribe must wake on exact recovery terminal")
+            .expect("unsubscribe task")
+            .expect("unsubscribe succeeds");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(HandlerCommand::UnsubscribeMarket(ids)) if ids == ["token-a"]
+        ));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn terminal_lag_reconciles_active_epochs_without_clearing_wire_in_flight() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
+        let handle = Handle::test_single_shard(tx, &[]);
+        handle.inner.ensure_terminal_listener();
+        let recovery = handle.inner.book_recovery();
+        let asset_ids = (0..80)
+            .map(|index| format!("token-{index}"))
+            .collect::<Vec<_>>();
+        let started = recovery.begin(asset_ids, 1, PRIMARY_SHARD_ID as u64, 0, Duration::ZERO);
+        assert_eq!(started.len(), 80);
+        {
+            let mut refresh = handle.inner.refresh_state.lock().await;
+            refresh
+                .wire_in_flight
+                .insert("pre-handler-token".to_string());
+            refresh.active_recoveries.extend(
+                started
+                    .iter()
+                    .map(|key| (key.asset_id.as_str().to_string(), key.recovery_epoch)),
+            );
+        }
+
+        for key in &started {
+            assert!(recovery.cancel(key, "test terminal burst").is_some());
+        }
+
+        nautilus_common::live::dst::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if handle
+                    .inner
+                    .refresh_state
+                    .lock()
+                    .await
+                    .active_recoveries
+                    .is_empty()
+                {
+                    break;
+                }
+                nautilus_common::live::dst::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("terminal listener did not reconcile broadcast lag");
+
+        let refresh = handle.inner.refresh_state.lock().await;
+        assert!(refresh.active_recoveries.is_empty());
+        assert!(refresh.wire_in_flight.contains("pre-handler-token"));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn terminal_listener_does_not_retain_pool_inner() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
+        let handle = Handle::test_single_shard(tx, &[]);
+        handle.inner.ensure_terminal_listener();
+        let inner = Arc::downgrade(&handle.inner);
+
+        drop(handle);
+
+        assert!(inner.upgrade().is_none());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn reconnect_connect_failure_preserves_assignments_and_healthy_shards() {
+        let inner = PoolInner::new(
+            Some("not-a-websocket-url".to_string()),
+            TransportBackend::default(),
+            false,
+            WS_DEFAULT_SUBSCRIPTIONS,
+        );
+        {
+            let mut state = inner.state.lock().expect("pool state mutex poisoned");
+            *state = state_with_shards(&[1, 1]);
+            state
+                .assignments
+                .insert(Ustr::from("token-a"), PRIMARY_SHARD_ID);
+            state
+                .assignments
+                .insert(Ustr::from("token-b"), PRIMARY_SHARD_ID + 1);
+        }
+
+        let error = tokio::time::timeout(Duration::from_secs(2), inner.reconnect_shard(0))
+            .await
+            .expect("invalid URL should fail without waiting")
+            .expect_err("replacement connect must fail");
+
+        assert!(!error.to_string().is_empty());
+        let state = inner.state.lock().expect("pool state mutex poisoned");
+        assert_eq!(state.shards.len(), 2);
+        assert_eq!(state.shards.get(&PRIMARY_SHARD_ID).unwrap().owned, 1);
+        assert_eq!(state.shards.get(&(PRIMARY_SHARD_ID + 1)).unwrap().owned, 1);
+        assert_eq!(state.assignments.get(&Ustr::from("token-a")), Some(&0));
+        assert_eq!(state.assignments.get(&Ustr::from("token-b")), Some(&1));
     }
 
     #[rstest]

@@ -48,6 +48,7 @@ pub use execution::ExecutionReport;
 pub enum DataEvent {
     Response(DataResponse),
     Data(Data),
+    BookRecovery(data::BookRecoveryBatch),
     Instrument(InstrumentAny), // TODO: Eventually this can be `Data` once Cython is gone
     FundingRate(FundingRateUpdate),
     InstrumentStatus(InstrumentStatus),

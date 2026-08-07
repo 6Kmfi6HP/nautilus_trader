@@ -20,7 +20,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -29,7 +29,7 @@ use axum::{
     Router,
     extract::{
         State,
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
     response::Response,
     routing::get,
@@ -40,8 +40,10 @@ use nautilus_network::websocket::TransportBackend;
 use nautilus_polymarket::{
     common::credential::Credential,
     websocket::{
-        client::PolymarketWebSocketClient, messages::PolymarketWsMessage,
+        client::PolymarketWebSocketClient,
+        messages::{MarketWsMessage, PolymarketQuote, PolymarketQuotes, PolymarketWsMessage},
         pool::PolymarketMarketConnectionPool,
+        recovery::{BufferDeltaResult, LiveBookRecoveryAck, LiveBookRecoverySource, MarketIngress},
     },
 };
 use rstest::rstest;
@@ -68,6 +70,8 @@ struct TestServerState {
     next_connection_id: Arc<AtomicUsize>,
     total_connections: Arc<AtomicUsize>,
     suppress_market_replies: Arc<AtomicBool>,
+    market_replies: Arc<tokio::sync::Mutex<Vec<Option<Value>>>>,
+    drop_close_code: Arc<AtomicU16>,
     ping_count: Arc<AtomicUsize>,
 }
 
@@ -84,6 +88,8 @@ impl Default for TestServerState {
             next_connection_id: Arc::new(AtomicUsize::new(0)),
             total_connections: Arc::new(AtomicUsize::new(0)),
             suppress_market_replies: Arc::new(AtomicBool::new(false)),
+            market_replies: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            drop_close_code: Arc::new(AtomicU16::new(0)),
             ping_count: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -194,11 +200,32 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>, is_us
                         )
                         .is_ok();
                     if state.drop_next_connection.swap(false, Ordering::Relaxed) || drop_selected {
-                        let _ = socket.send(Message::Close(None)).await;
+                        let code = state.drop_close_code.swap(0, Ordering::Relaxed);
+                        let close = (code != 0).then_some(CloseFrame {
+                            code,
+                            reason: "scripted reconnect".into(),
+                        });
+                        let _ = socket.send(Message::Close(close)).await;
                         break;
                     }
 
                     if state.suppress_market_replies.load(Ordering::Relaxed) {
+                        continue;
+                    }
+
+                    let scripted = {
+                        let mut replies = state.market_replies.lock().await;
+                        (!replies.is_empty()).then(|| replies.remove(0))
+                    };
+                    if let Some(reply) = scripted {
+                        let Some(reply) = reply else { continue };
+                        if socket
+                            .send(Message::Text(reply.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                         continue;
                     }
 
@@ -513,6 +540,194 @@ async fn test_refresh_sends_ordered_wire_pair_and_preserves_retained_subscriptio
         Some("subscribe")
     );
     assert_eq!(client.subscription_count(), 1);
+
+    client.disconnect().await.expect("disconnect failed");
+}
+
+#[rstest]
+#[tokio::test]
+async fn recovery_discards_pre_snapshot_delta_and_coalesces_duplicate_heartbeats_until_ack() {
+    let state = Arc::new(TestServerState::default());
+    let mut snapshot = load_json("ws_market_book_msg.json");
+    let market = snapshot["market"].clone();
+    let price_change = |timestamp: &str, price: &str| {
+        json!({
+            "event_type": "price_change",
+            "market": market.clone(),
+            "price_changes": [{
+                "asset_id": TEST_ASSET_ID,
+                "price": price,
+                "side": "BUY",
+                "size": "10",
+                "hash": format!("hash-{timestamp}"),
+                "best_bid": price,
+                "best_ask": "0.52"
+            }],
+            "timestamp": timestamp
+        })
+    };
+    snapshot["timestamp"] = Value::String("1703875202000".to_string());
+    *state.market_replies.lock().await = vec![
+        Some(json!([snapshot.clone()])),
+        None,
+        Some(json!([
+            price_change("1703875201000", "0.49"),
+            snapshot,
+            price_change("1703875203000", "0.50")
+        ])),
+    ];
+
+    let addr = start_ws_server(state.clone()).await;
+    let mut client = PolymarketWebSocketClient::new_market(
+        Some(format!("ws://{addr}/ws/market")),
+        false,
+        TransportBackend::default(),
+    );
+    client.connect().await.expect("connect failed");
+    client
+        .subscribe_market(vec![TEST_ASSET_ID.to_string()])
+        .await
+        .expect("subscribe failed");
+    assert!(matches!(
+        client.next_message().await,
+        Some(PolymarketWsMessage::Market(_))
+    ));
+
+    client
+        .refresh_market(vec![TEST_ASSET_ID.to_string()])
+        .await
+        .expect("refresh failed");
+    let started = client.next_message().await.expect("recovery barrier");
+    let PolymarketWsMessage::BookRecoveryStarted(keys) = started else {
+        panic!("expected recovery barrier, received {started:?}");
+    };
+    assert_eq!(keys.len(), 1);
+
+    let message = client.next_message().await.expect("recovery batch");
+    let PolymarketWsMessage::BookRecoveryBatch(batch) = message else {
+        panic!("expected recovery batch, received {message:?}");
+    };
+    assert!(batch.buffered_deltas.is_empty());
+    assert!(batch.snapshot.ingress_ordinal > batch.key.barrier_ordinal);
+
+    wait_for_market_payload_count(&state, 3, Duration::from_secs(2)).await;
+    for _ in 0..2 {
+        client
+            .refresh_market(vec![TEST_ASSET_ID.to_string()])
+            .await
+            .expect("duplicate heartbeat refresh should coalesce");
+    }
+    nautilus_common::live::dst::task::yield_now().await;
+    assert_eq!(state.received_market_payloads.lock().await.len(), 3);
+
+    let old_ingress = MarketIngress {
+        message: MarketWsMessage::PriceChange(PolymarketQuotes {
+            market: match &batch.snapshot.message {
+                MarketWsMessage::Book(snapshot) => snapshot.market,
+                _ => unreachable!("recovery snapshot must be a book"),
+            },
+            price_changes: vec![PolymarketQuote {
+                asset_id: batch.key.asset_id,
+                price: "0.48".to_string(),
+                side: nautilus_polymarket::common::enums::PolymarketOrderSide::Buy,
+                size: "1".to_string(),
+                hash: "old-connection".to_string(),
+                best_bid: Some("0.48".to_string()),
+                best_ask: Some("0.52".to_string()),
+            }],
+            timestamp: "1703875204000".to_string(),
+        }),
+        shard_id: batch.key.shard_id,
+        connection_epoch: batch.key.connection_epoch.saturating_sub(1),
+        ingress_ordinal: batch.snapshot.ingress_ordinal + 2,
+    };
+    assert!(matches!(
+        batch.recovery.buffer_delta(old_ingress),
+        BufferDeltaResult::Stale(_)
+    ));
+
+    batch
+        .commit_ticket
+        .try_claim()
+        .expect("claim recovery commit ticket");
+    batch
+        .commit_ticket
+        .complete_applied()
+        .expect("complete recovery commit ticket");
+    let ack = batch
+        .recovery
+        .acknowledge(
+            &batch.key,
+            batch.snapshot.ingress_ordinal,
+            batch.source,
+            Duration::from_secs(1),
+        )
+        .expect("exact ACK should release buffered deltas");
+    let LiveBookRecoveryAck::Released(release) = ack else {
+        panic!("WebSocket ACK must release buffered deltas");
+    };
+    assert_eq!(release.buffered_deltas.len(), 1);
+    assert!(
+        release.buffered_deltas[0].ingress_ordinal > batch.snapshot.ingress_ordinal,
+        "only the post-snapshot delta may be released"
+    );
+
+    client.disconnect().await.expect("disconnect failed");
+}
+
+#[rstest]
+#[tokio::test]
+async fn close_1013_recovery_barrier_precedes_replacement_snapshot() {
+    let state = Arc::new(TestServerState::default());
+    let addr = start_ws_server(state.clone()).await;
+    let mut client = PolymarketWebSocketClient::new_market(
+        Some(format!("ws://{addr}/ws/market")),
+        false,
+        TransportBackend::default(),
+    );
+    client.connect().await.expect("connect failed");
+    client
+        .subscribe_market(vec![TEST_ASSET_ID.to_string()])
+        .await
+        .expect("subscribe failed");
+    let _ = client.next_message().await;
+
+    state.drop_close_code.store(1013, Ordering::Relaxed);
+    state.drop_next_connection.store(true, Ordering::Relaxed);
+    client
+        .subscribe_market(vec![TEST_ASSET_ID.to_string()])
+        .await
+        .expect("trigger 1013 close");
+    wait_until_async(
+        || {
+            let state = state.clone();
+            async move { state.total_connections.load(Ordering::Relaxed) >= 2 }
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+
+    let (started_index, batch_index) = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut index = 0;
+        let mut started_index = None;
+        loop {
+            match client.next_message().await {
+                Some(PolymarketWsMessage::BookRecoveryStarted(keys)) => {
+                    assert_eq!(keys[0].asset_id.as_str(), TEST_ASSET_ID);
+                    started_index = Some(index);
+                }
+                Some(PolymarketWsMessage::BookRecoveryBatch(_)) => {
+                    break (started_index.expect("barrier before batch"), index);
+                }
+                Some(_) => {}
+                None => panic!("websocket closed before recovery batch"),
+            }
+            index += 1;
+        }
+    })
+    .await
+    .expect("1013 recovery timed out");
+    assert!(started_index < batch_index);
 
     client.disconnect().await.expect("disconnect failed");
 }
@@ -996,7 +1211,7 @@ async fn test_reconnect_replays_empty_market_discovery_subscription() {
 
 #[rstest]
 #[tokio::test]
-async fn test_reconnect_asset_replay_delivers_book_from_new_connection() {
+async fn test_reconnect_asset_replay_delivers_recovery_batch_from_new_connection() {
     let state = Arc::new(TestServerState::default());
     let addr = start_ws_server(state.clone()).await;
     let ws_url = format!("ws://{addr}/ws/market");
@@ -1019,16 +1234,24 @@ async fn test_reconnect_asset_replay_delivers_book_from_new_connection() {
         .expect("reconnect trigger failed");
     let resumed = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let message = client.next_message().await;
-            if !matches!(message, Some(PolymarketWsMessage::Reconnected)) {
-                break message;
+            match client.next_message().await {
+                Some(PolymarketWsMessage::BookRecoveryBatch(batch)) => break batch,
+                Some(
+                    PolymarketWsMessage::Reconnected | PolymarketWsMessage::BookRecoveryStarted(_),
+                ) => {}
+                Some(message) => panic!("unexpected post-reconnect message: {message:?}"),
+                None => panic!("market stream ended before recovery snapshot"),
             }
         }
     })
     .await
     .expect("post-reconnect book timed out");
 
-    assert!(matches!(resumed, Some(PolymarketWsMessage::Market(_))));
+    assert_eq!(resumed.source, LiveBookRecoverySource::WebSocket);
+    assert!(matches!(
+        resumed.snapshot.message,
+        MarketWsMessage::Book(ref snapshot) if snapshot.asset_id.as_str() == TEST_ASSET_ID
+    ));
     client.disconnect().await.expect("disconnect failed");
 }
 

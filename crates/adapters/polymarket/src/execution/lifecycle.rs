@@ -322,7 +322,10 @@ impl PolymarketExecutionClient {
                     }
                     Some(
                         PolymarketWsMessage::Market(_)
-                        | PolymarketWsMessage::RefreshStarted(_),
+                        | PolymarketWsMessage::RefreshStarted(_)
+                        | PolymarketWsMessage::BookRecoveryStarted(_)
+                        | PolymarketWsMessage::BookRecoveryBatch(_)
+                        | PolymarketWsMessage::BookRecoveryFailed(_),
                     ) => {}
                     Some(PolymarketWsMessage::Reconnected) => {
                         log::info!("User WebSocket reconnected");

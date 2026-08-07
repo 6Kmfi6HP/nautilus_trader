@@ -21,9 +21,10 @@ use nautilus_common::{
     msgbus::{self, Handler, MStr, Topic, switchboard},
     timer::TimeEvent,
 };
+use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::{OrderBookDeltas, OrderBookDepth10, QuoteTick},
-    enums::InstrumentClass,
+    enums::{BookAction, InstrumentClass, RecordFlag},
     identifiers::{InstrumentId, Venue},
     instruments::Instrument,
     orderbook::OrderBook,
@@ -87,6 +88,81 @@ impl BookUpdater {
             cache,
             emit_quotes_from_book,
         }
+    }
+
+    /// Applies a recovery batch transactionally and returns the committed timestamp.
+    pub(crate) fn apply_recovery_batch(
+        &self,
+        deltas: &OrderBookDeltas,
+        expected_ts_last: UnixNanos,
+    ) -> anyhow::Result<UnixNanos> {
+        if deltas.instrument_id != self.instrument_id {
+            anyhow::bail!(
+                "Recovery batch instrument {} does not match updater {}",
+                deltas.instrument_id,
+                self.instrument_id,
+            );
+        }
+        let Some(first) = deltas.deltas.first() else {
+            anyhow::bail!("Recovery batch for {} is empty", self.instrument_id);
+        };
+        if first.action != BookAction::Clear || !RecordFlag::F_SNAPSHOT.matches(first.flags) {
+            anyhow::bail!(
+                "Recovery batch for {} must begin with a snapshot clear",
+                self.instrument_id,
+            );
+        }
+        let last = deltas
+            .deltas
+            .last()
+            .expect("non-empty recovery batch checked above");
+        if last.ts_event != expected_ts_last {
+            anyhow::bail!(
+                "Recovery batch final timestamp mismatch for {}: expected {}, was {}",
+                self.instrument_id,
+                expected_ts_last,
+                last.ts_event,
+            );
+        }
+
+        let mut recovered = self
+            .cache
+            .borrow()
+            .order_book(&self.instrument_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("No managed order book for {}", self.instrument_id))?;
+        if expected_ts_last < recovered.ts_last {
+            anyhow::bail!(
+                "Recovery batch timestamp regresses {}: current {}, expected {}",
+                self.instrument_id,
+                recovered.ts_last,
+                expected_ts_last,
+            );
+        }
+        recovered.apply_deltas(deltas)?;
+        if recovered.ts_last != expected_ts_last {
+            anyhow::bail!(
+                "Recovery batch final timestamp mismatch for {}: expected {}, was {}",
+                self.instrument_id,
+                expected_ts_last,
+                recovered.ts_last,
+            );
+        }
+
+        let quote = self
+            .emit_quotes_from_book
+            .then(|| derive_quote_from_book(&recovered));
+        let mut cache = self.cache.borrow_mut();
+        let book = cache
+            .order_book_mut(&self.instrument_id)
+            .ok_or_else(|| anyhow::anyhow!("No managed order book for {}", self.instrument_id))?;
+        *book = recovered;
+        drop(cache);
+
+        if let Some(quote) = quote.flatten() {
+            publish_quote_if_changed(&self.cache, quote);
+        }
+        Ok(expected_ts_last)
     }
 }
 
@@ -305,13 +381,148 @@ mod tests {
     use nautilus_common::msgbus::TypedHandler;
     use nautilus_core::{UUID4, UnixNanos};
     use nautilus_model::{
-        data::BookOrder,
+        data::{BookOrder, OrderBookDelta},
         enums::{BookType, OrderSide},
         types::{Price, Quantity},
     };
     use rstest::rstest;
 
     use super::*;
+
+    fn seeded_updater(
+        instrument_id: InstrumentId,
+        ts_last: u64,
+    ) -> (BookUpdater, Rc<RefCell<Cache>>) {
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+        book.add(
+            BookOrder::new(OrderSide::Buy, Price::from("100.00"), Quantity::from(10), 0),
+            0,
+            1,
+            UnixNanos::from(ts_last),
+        );
+        cache.borrow_mut().add_order_book(book).unwrap();
+        (
+            BookUpdater::new(&instrument_id, cache.clone(), false),
+            cache,
+        )
+    }
+
+    fn snapshot_deltas(instrument_id: InstrumentId, ts_last: u64) -> OrderBookDeltas {
+        OrderBookDeltas::new(
+            instrument_id,
+            vec![
+                OrderBookDelta::clear(
+                    instrument_id,
+                    2,
+                    UnixNanos::from(ts_last - 1),
+                    UnixNanos::from(ts_last - 1),
+                ),
+                OrderBookDelta::new(
+                    instrument_id,
+                    BookAction::Add,
+                    BookOrder::new(OrderSide::Buy, Price::from("101.00"), Quantity::from(5), 0),
+                    RecordFlag::F_LAST as u8,
+                    3,
+                    UnixNanos::from(ts_last),
+                    UnixNanos::from(ts_last),
+                ),
+            ],
+        )
+    }
+
+    fn assert_seeded_book_unchanged(cache: &Rc<RefCell<Cache>>, instrument_id: InstrumentId) {
+        let cache = cache.borrow();
+        let book = cache.order_book(&instrument_id).unwrap();
+        assert_eq!(book.best_bid_price(), Some(Price::from("100.00")));
+        assert_eq!(book.best_bid_size(), Some(Quantity::from(10)));
+        assert_eq!(book.sequence, 1);
+        assert_eq!(book.ts_last, UnixNanos::from(20));
+        assert_eq!(book.update_count, 1);
+    }
+
+    #[rstest]
+    fn recovery_rejects_non_snapshot_first_delta_without_mutating_cache() {
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+        let (updater, cache) = seeded_updater(instrument_id, 20);
+        let malformed = OrderBookDeltas::new(
+            instrument_id,
+            vec![OrderBookDelta::new(
+                instrument_id,
+                BookAction::Add,
+                BookOrder::new(OrderSide::Buy, Price::from("101.00"), Quantity::from(5), 0),
+                RecordFlag::F_LAST as u8,
+                2,
+                UnixNanos::from(30),
+                UnixNanos::from(30),
+            )],
+        );
+
+        assert!(updater.apply_recovery_batch(&malformed, 30.into()).is_err());
+        assert_seeded_book_unchanged(&cache, instrument_id);
+    }
+
+    #[rstest]
+    fn recovery_mid_batch_failure_does_not_partially_clear_managed_book() {
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+        let (updater, cache) = seeded_updater(instrument_id, 20);
+        let mut deltas = snapshot_deltas(instrument_id, 30).deltas;
+        deltas.push(OrderBookDelta::new(
+            instrument_id,
+            BookAction::Add,
+            BookOrder::new(
+                OrderSide::NoOrderSide,
+                Price::from("102.00"),
+                Quantity::from(1),
+                42,
+            ),
+            RecordFlag::F_LAST as u8,
+            4,
+            UnixNanos::from(31),
+            UnixNanos::from(31),
+        ));
+
+        assert!(
+            updater
+                .apply_recovery_batch(&OrderBookDeltas::new(instrument_id, deltas), 31.into())
+                .is_err()
+        );
+        assert_seeded_book_unchanged(&cache, instrument_id);
+    }
+
+    #[rstest]
+    fn recovery_rejects_timestamp_regression_without_mutating_cache() {
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+        let (updater, cache) = seeded_updater(instrument_id, 20);
+
+        let result = updater.apply_recovery_batch(&snapshot_deltas(instrument_id, 19), 19.into());
+
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("timestamp regresses")
+        );
+        assert_seeded_book_unchanged(&cache, instrument_id);
+    }
+
+    #[rstest]
+    fn recovery_rejects_claimed_timestamp_that_masks_regression() {
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+        let (updater, cache) = seeded_updater(instrument_id, 20);
+
+        let result = updater.apply_recovery_batch(&snapshot_deltas(instrument_id, 19), 20.into());
+
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("final timestamp mismatch")
+        );
+        assert_seeded_book_unchanged(&cache, instrument_id);
+    }
 
     #[rstest]
     fn snapshot_skips_missing_order_book() {

@@ -46,6 +46,10 @@ fn default_updown_assets() -> Vec<String> {
     vec!["btc".to_string()]
 }
 
+fn default_book_recovery_reconnect_backoff_secs() -> Vec<u64> {
+    vec![30, 60, 120, 240, 600]
+}
+
 /// Rust-backed event slug builder for Polymarket Up/Down markets.
 ///
 /// Up/Down event slugs follow the pattern
@@ -279,6 +283,30 @@ pub struct PolymarketDataClientConfig {
     pub ws_timeout_secs: u64,
     #[builder(default = crate::common::consts::WS_DEFAULT_SUBSCRIPTIONS)]
     pub ws_max_subscriptions: usize,
+    /// Timeout for fetching a recovery order book snapshot in seconds.
+    #[builder(default = 10)]
+    pub book_recovery_snapshot_timeout_secs: u64,
+    /// Maximum number of WebSocket frames buffered during recovery.
+    #[builder(default = 1_024)]
+    pub book_recovery_buffer_max_frames: usize,
+    /// Maximum total size of WebSocket frames buffered during recovery in bytes.
+    #[builder(default = 4 * 1024 * 1024)]
+    pub book_recovery_buffer_max_bytes: usize,
+    /// Maximum time WebSocket frames may remain buffered during recovery in seconds.
+    #[builder(default = 10)]
+    pub book_recovery_buffer_timeout_secs: u64,
+    /// Reconnect recovery retry backoff schedule in seconds.
+    #[builder(default = default_book_recovery_reconnect_backoff_secs())]
+    pub book_recovery_reconnect_backoff_secs: Vec<u64>,
+    /// Interval between successful REST recovery polls in seconds.
+    #[builder(default = 5)]
+    pub book_recovery_rest_poll_interval_secs: u64,
+    /// Maximum REST recovery poll backoff after an error in seconds.
+    #[builder(default = 60)]
+    pub book_recovery_rest_poll_error_max_secs: u64,
+    /// Maximum wait for a managed-cache recovery commit acknowledgement in seconds.
+    #[builder(default = 10)]
+    pub book_recovery_commit_timeout_secs: u64,
     /// Instrument reload interval in minutes.
     pub update_instruments_interval_mins: Option<u64>,
     /// Whether to subscribe to new market discovery events via WebSocket.
@@ -347,6 +375,14 @@ nautilus_core::impl_pyo3_config_getters!(PolymarketDataClientConfig {
     http_timeout_secs: u64,
     ws_timeout_secs: u64,
     ws_max_subscriptions: usize,
+    book_recovery_snapshot_timeout_secs: u64,
+    book_recovery_buffer_max_frames: usize,
+    book_recovery_buffer_max_bytes: usize,
+    book_recovery_buffer_timeout_secs: u64,
+    book_recovery_reconnect_backoff_secs: Vec<u64>,
+    book_recovery_rest_poll_interval_secs: u64,
+    book_recovery_rest_poll_error_max_secs: u64,
+    book_recovery_commit_timeout_secs: u64,
     update_instruments_interval_mins: Option<u64>,
     subscribe_new_markets: bool,
     auto_load_missing_instruments: bool,
@@ -386,6 +422,38 @@ impl Debug for PolymarketDataClientConfig {
             .field("http_timeout_secs", &self.http_timeout_secs)
             .field("ws_timeout_secs", &self.ws_timeout_secs)
             .field("ws_max_subscriptions", &self.ws_max_subscriptions)
+            .field(
+                "book_recovery_snapshot_timeout_secs",
+                &self.book_recovery_snapshot_timeout_secs,
+            )
+            .field(
+                "book_recovery_buffer_max_frames",
+                &self.book_recovery_buffer_max_frames,
+            )
+            .field(
+                "book_recovery_buffer_max_bytes",
+                &self.book_recovery_buffer_max_bytes,
+            )
+            .field(
+                "book_recovery_buffer_timeout_secs",
+                &self.book_recovery_buffer_timeout_secs,
+            )
+            .field(
+                "book_recovery_reconnect_backoff_secs",
+                &self.book_recovery_reconnect_backoff_secs,
+            )
+            .field(
+                "book_recovery_rest_poll_interval_secs",
+                &self.book_recovery_rest_poll_interval_secs,
+            )
+            .field(
+                "book_recovery_rest_poll_error_max_secs",
+                &self.book_recovery_rest_poll_error_max_secs,
+            )
+            .field(
+                "book_recovery_commit_timeout_secs",
+                &self.book_recovery_commit_timeout_secs,
+            )
             .field(
                 "update_instruments_interval_mins",
                 &self.update_instruments_interval_mins,
@@ -730,6 +798,63 @@ resolve_poll_max_wait_secs = 1800
             toml::from_str("drop_quotes_missing_side = false").unwrap();
 
         assert!(!config.drop_quotes_missing_side);
+    }
+
+    #[rstest]
+    fn test_data_config_toml_empty_uses_book_recovery_defaults() {
+        let config: PolymarketDataClientConfig = toml::from_str("").unwrap();
+
+        assert_eq!(config.book_recovery_snapshot_timeout_secs, 10);
+        assert_eq!(config.book_recovery_buffer_max_frames, 1_024);
+        assert_eq!(config.book_recovery_buffer_max_bytes, 4 * 1024 * 1024);
+        assert_eq!(config.book_recovery_buffer_timeout_secs, 10);
+        assert_eq!(
+            config.book_recovery_reconnect_backoff_secs,
+            [30, 60, 120, 240, 600]
+        );
+        assert_eq!(config.book_recovery_rest_poll_interval_secs, 5);
+        assert_eq!(config.book_recovery_rest_poll_error_max_secs, 60);
+        assert_eq!(config.book_recovery_commit_timeout_secs, 10);
+    }
+
+    #[rstest]
+    fn test_data_config_toml_sets_book_recovery_overrides() {
+        let config: PolymarketDataClientConfig = toml::from_str(
+            "
+book_recovery_snapshot_timeout_secs = 11
+book_recovery_buffer_max_frames = 2_048
+book_recovery_buffer_max_bytes = 8_388_608
+book_recovery_buffer_timeout_secs = 12
+book_recovery_reconnect_backoff_secs = [1, 3, 7]
+book_recovery_rest_poll_interval_secs = 6
+book_recovery_rest_poll_error_max_secs = 61
+book_recovery_commit_timeout_secs = 13
+",
+        )
+        .unwrap();
+
+        assert_eq!(config.book_recovery_snapshot_timeout_secs, 11);
+        assert_eq!(config.book_recovery_buffer_max_frames, 2_048);
+        assert_eq!(config.book_recovery_buffer_max_bytes, 8_388_608);
+        assert_eq!(config.book_recovery_buffer_timeout_secs, 12);
+        assert_eq!(config.book_recovery_reconnect_backoff_secs, [1, 3, 7]);
+        assert_eq!(config.book_recovery_rest_poll_interval_secs, 6);
+        assert_eq!(config.book_recovery_rest_poll_error_max_secs, 61);
+        assert_eq!(config.book_recovery_commit_timeout_secs, 13);
+    }
+
+    #[rstest]
+    fn test_data_config_debug_includes_book_recovery_settings() {
+        let debug = format!("{:?}", PolymarketDataClientConfig::default());
+
+        assert!(debug.contains("book_recovery_snapshot_timeout_secs: 10"));
+        assert!(debug.contains("book_recovery_buffer_max_frames: 1024"));
+        assert!(debug.contains("book_recovery_buffer_max_bytes: 4194304"));
+        assert!(debug.contains("book_recovery_buffer_timeout_secs: 10"));
+        assert!(debug.contains("book_recovery_reconnect_backoff_secs: [30, 60, 120, 240, 600]"));
+        assert!(debug.contains("book_recovery_rest_poll_interval_secs: 5"));
+        assert!(debug.contains("book_recovery_rest_poll_error_max_secs: 60"));
+        assert!(debug.contains("book_recovery_commit_timeout_secs: 10"));
     }
 
     #[rstest]

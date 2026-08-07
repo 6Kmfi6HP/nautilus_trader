@@ -32,11 +32,47 @@ use super::{
     client::WsChannel,
     messages::{
         MarketInitialSubscribeRequest, MarketSubscribeRequest, MarketUnsubscribeRequest,
-        MarketWsMessage, PolymarketWsAuth, PolymarketWsMessage, UserSubscribeRequest,
-        UserWsMessage,
+        MarketWsMessage, PolymarketBookSnapshot, PolymarketWsAuth, PolymarketWsMessage,
+        UserSubscribeRequest, UserWsMessage,
+    },
+    recovery::{
+        AcceptSnapshotResult, BufferDeltaResult, LiveBookRecovery, LiveBookRecoveryAction,
+        LiveBookRecoveryFailure, MarketIngress,
     },
 };
 use crate::common::credential::Credential;
+
+#[derive(Debug)]
+pub(super) enum TransportIngress {
+    Market(Vec<(u64, MarketWsMessage)>),
+    Raw(Message),
+}
+
+pub(super) fn decode_market_messages(text: &str) -> Vec<MarketWsMessage> {
+    if text == "NO NEW ASSETS" {
+        return Vec::new();
+    }
+
+    if let Ok(msgs) = serde_json::from_str::<Vec<&RawValue>>(text) {
+        msgs.into_iter()
+            .filter_map(
+                |raw| match serde_json::from_str::<MarketWsMessage>(raw.get()) {
+                    Ok(msg) => Some(msg),
+                    Err(e) => {
+                        log::warn!("Failed to parse market WS batch element: {e}");
+                        None
+                    }
+                },
+            )
+            .flat_map(FeedHandler::expand_market_message)
+            .collect()
+    } else if let Ok(msg) = serde_json::from_str::<MarketWsMessage>(text) {
+        FeedHandler::expand_market_message(msg)
+    } else {
+        log::warn!("Failed to parse market WS message: {text}");
+        Vec::new()
+    }
+}
 
 /// Commands sent from the outer client to the inner message handler.
 #[derive(Debug)]
@@ -54,6 +90,11 @@ pub enum HandlerCommand {
         asset_ids: Vec<String>,
         completion: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     },
+    /// Inject a recovery-only REST snapshot into the shard's ordered ingress stream.
+    RecoverySnapshot {
+        snapshot: PolymarketBookSnapshot,
+        completion: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    },
     /// Send the authenticated subscribe message on the user channel.
     SubscribeUser,
 }
@@ -63,7 +104,7 @@ pub(super) struct FeedHandler {
     channel: WsChannel,
     client: Option<WebSocketClient>,
     cmd_rx: UnboundedReceiver<HandlerCommand>,
-    raw_rx: UnboundedReceiver<Message>,
+    raw_rx: UnboundedReceiver<TransportIngress>,
     out_tx: UnboundedSender<PolymarketWsMessage>,
     credential: Option<Credential>,
     subscriptions: SubscriptionState,
@@ -81,6 +122,9 @@ pub(super) struct FeedHandler {
     connection_epoch: u64,
     shard_id: u64,
     awaiting_feed_resume_epoch: Option<u64>,
+    recovery: LiveBookRecovery,
+    recovery_origin: nautilus_common::live::dst::time::Instant,
+    ingress_ordinal_state: Arc<AtomicU64>,
 }
 
 impl FeedHandler {
@@ -89,7 +133,7 @@ impl FeedHandler {
         signal: Arc<AtomicBool>,
         channel: WsChannel,
         cmd_rx: UnboundedReceiver<HandlerCommand>,
-        raw_rx: UnboundedReceiver<Message>,
+        raw_rx: UnboundedReceiver<TransportIngress>,
         out_tx: UnboundedSender<PolymarketWsMessage>,
         credential: Option<Credential>,
         subscriptions: SubscriptionState,
@@ -100,6 +144,9 @@ impl FeedHandler {
         connection_epoch_state: Arc<AtomicU64>,
         connection_epoch: u64,
         shard_id: u64,
+        recovery: LiveBookRecovery,
+        recovery_origin: nautilus_common::live::dst::time::Instant,
+        ingress_ordinal_state: Arc<AtomicU64>,
     ) -> Self {
         Self {
             signal,
@@ -120,6 +167,9 @@ impl FeedHandler {
             connection_epoch,
             shard_id,
             awaiting_feed_resume_epoch: None,
+            recovery,
+            recovery_origin,
+            ingress_ordinal_state,
         }
     }
 
@@ -136,6 +186,116 @@ impl FeedHandler {
     fn replay_epoch_is_current(&self, expected_epoch: u64) -> bool {
         expected_epoch == self.connection_epoch
             && expected_epoch == self.connection_epoch_state.load(Ordering::SeqCst)
+    }
+
+    fn recovery_now(&self) -> std::time::Duration {
+        self.recovery_origin.elapsed()
+    }
+
+    fn market_ingress(&self, message: MarketWsMessage, ingress_ordinal: u64) -> MarketIngress {
+        MarketIngress {
+            message,
+            shard_id: self.shard_id,
+            connection_epoch: self.connection_epoch,
+            ingress_ordinal,
+        }
+    }
+
+    fn failure_from_action(action: LiveBookRecoveryAction) -> LiveBookRecoveryFailure {
+        match action {
+            LiveBookRecoveryAction::ReconnectShard(failure)
+            | LiveBookRecoveryAction::RestFallback(failure)
+            | LiveBookRecoveryAction::Quarantined(failure)
+            | LiveBookRecoveryAction::Cancelled(failure) => failure,
+        }
+    }
+
+    fn route_market_ingress(&self, ingress: MarketIngress) -> Option<PolymarketWsMessage> {
+        match ingress.message {
+            MarketWsMessage::PriceChange(_) => {
+                match self.recovery.buffer_delta_at(ingress, self.recovery_now()) {
+                    BufferDeltaResult::Unmanaged(ingress) => {
+                        Some(PolymarketWsMessage::Market(ingress))
+                    }
+                    BufferDeltaResult::Buffered => None,
+                    BufferDeltaResult::Rejected(action) => {
+                        Some(PolymarketWsMessage::BookRecoveryFailed(vec![
+                            Self::failure_from_action(action),
+                        ]))
+                    }
+                    BufferDeltaResult::Stale(failure) => {
+                        log::debug!(
+                            "Dropping stale recovery delta asset_id={} shard_id={} connection_epoch={}: {}",
+                            failure.key.asset_id,
+                            failure.key.shard_id,
+                            failure.key.connection_epoch,
+                            failure.reason,
+                        );
+                        None
+                    }
+                }
+            }
+            MarketWsMessage::Book(_) => {
+                match self.recovery.accept_snapshot(ingress, self.recovery_now()) {
+                    AcceptSnapshotResult::Unmanaged(ingress) => {
+                        Some(PolymarketWsMessage::Market(ingress))
+                    }
+                    AcceptSnapshotResult::Commit(batch) => {
+                        Some(PolymarketWsMessage::BookRecoveryBatch(batch))
+                    }
+                    AcceptSnapshotResult::Deferred => None,
+                    AcceptSnapshotResult::Rejected(action) => {
+                        Some(PolymarketWsMessage::BookRecoveryFailed(vec![
+                            Self::failure_from_action(action),
+                        ]))
+                    }
+                    AcceptSnapshotResult::Stale(failure) => {
+                        log::debug!(
+                            "Dropping stale recovery snapshot asset_id={} shard_id={} connection_epoch={}: {}",
+                            failure.key.asset_id,
+                            failure.key.shard_id,
+                            failure.key.connection_epoch,
+                            failure.reason,
+                        );
+                        None
+                    }
+                }
+            }
+            message => Some(PolymarketWsMessage::Market(MarketIngress {
+                message,
+                shard_id: ingress.shard_id,
+                connection_epoch: ingress.connection_epoch,
+                ingress_ordinal: ingress.ingress_ordinal,
+            })),
+        }
+    }
+
+    fn expand_market_message(message: MarketWsMessage) -> Vec<MarketWsMessage> {
+        let MarketWsMessage::PriceChange(quotes) = message else {
+            return vec![message];
+        };
+        quotes
+            .price_changes
+            .into_iter()
+            .map(|change| {
+                MarketWsMessage::PriceChange(super::messages::PolymarketQuotes {
+                    market: quotes.market,
+                    price_changes: vec![change],
+                    timestamp: quotes.timestamp.clone(),
+                })
+            })
+            .collect()
+    }
+
+    fn retry_recovery_keys(
+        &self,
+        keys: &[super::recovery::LiveBookRecoveryKey],
+        reason: &str,
+    ) -> Vec<LiveBookRecoveryFailure> {
+        keys.iter()
+            .filter_map(|key| self.recovery.retry(key, reason, self.recovery_now()))
+            .map(Self::failure_from_action)
+            .collect()
     }
 
     async fn send_subscribe_market(
@@ -327,26 +487,17 @@ impl FeedHandler {
         }
 
         match self.channel {
-            WsChannel::Market => {
-                if let Ok(msgs) = serde_json::from_str::<Vec<&RawValue>>(text) {
-                    msgs.into_iter()
-                        .filter_map(|raw| {
-                            match serde_json::from_str::<MarketWsMessage>(raw.get()) {
-                                Ok(msg) => Some(PolymarketWsMessage::Market(msg)),
-                                Err(e) => {
-                                    log::warn!("Failed to parse market WS batch element: {e}");
-                                    None
-                                }
-                            }
-                        })
-                        .collect()
-                } else if let Ok(msg) = serde_json::from_str::<MarketWsMessage>(text) {
-                    vec![PolymarketWsMessage::Market(msg)]
-                } else {
-                    log::warn!("Failed to parse market WS message: {text}");
-                    vec![]
-                }
-            }
+            WsChannel::Market => decode_market_messages(text)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(offset, message)| {
+                    let ordinal = u64::try_from(offset)
+                        .expect("market message count exceeds u64")
+                        .saturating_add(1);
+                    let ingress = self.market_ingress(message, ordinal);
+                    self.route_market_ingress(ingress)
+                })
+                .collect(),
             WsChannel::User => {
                 if let Ok(msgs) = serde_json::from_str::<Vec<UserWsMessage>>(text) {
                     msgs.into_iter().map(PolymarketWsMessage::User).collect()
@@ -398,11 +549,40 @@ impl FeedHandler {
                             asset_ids: ids,
                             completion,
                         } => {
+                            let keys = self.recovery.begin(
+                                ids,
+                                self.connection_epoch,
+                                self.shard_id,
+                                self.ingress_ordinal_state.load(Ordering::Acquire),
+                                self.recovery_now(),
+                            );
+                            if keys.is_empty() {
+                                let _ = completion.send(Ok(()));
+                                continue;
+                            }
+                            for key in &keys {
+                                log::info!(
+                                    "book_recovery_request_accepted asset_id={} recovery_epoch={} connection_epoch={} shard_id={} source=websocket ordinal={} elapsed_ms=0",
+                                    key.asset_id,
+                                    key.recovery_epoch,
+                                    key.connection_epoch,
+                                    key.shard_id,
+                                    key.barrier_ordinal,
+                                );
+                            }
+                            let ids = keys
+                                .iter()
+                                .map(|key| key.asset_id.as_str().to_string())
+                                .collect::<Vec<_>>();
                             let retained_count = self.subscriptions.all_topics().len();
                             if self
-                                .send(PolymarketWsMessage::RefreshStarted(ids.clone()))
+                                .send(PolymarketWsMessage::BookRecoveryStarted(keys.clone()))
                                 .is_err()
                             {
+                                self.retry_recovery_keys(
+                                    &keys,
+                                    "Failed to publish recovery barrier",
+                                );
                                 log::error!(
                                     "refresh_failed shard_id={} channel={:?} connection_epoch={} asset_count={} retained_desired_count={} stage=barrier",
                                     self.shard_id,
@@ -416,7 +596,18 @@ impl FeedHandler {
                                 )));
                                 continue;
                             }
-                            if !self.send_unsubscribe_market(&ids).await {
+                            if self.market_subscription_initialized
+                                && !self.send_unsubscribe_market(&ids).await
+                            {
+                                let failures = self.retry_recovery_keys(
+                                    &keys,
+                                    "Failed to send market recovery unsubscribe",
+                                );
+                                if !failures.is_empty() {
+                                    let _ = self.send(PolymarketWsMessage::BookRecoveryFailed(
+                                        failures,
+                                    ));
+                                }
                                 log::error!(
                                     "refresh_failed shard_id={} channel={:?} connection_epoch={} asset_count={} retained_desired_count={} stage=unsubscribe",
                                     self.shard_id,
@@ -432,16 +623,28 @@ impl FeedHandler {
                             }
                             let sent = self.send_subscribe_market(&ids, None).await;
                             if sent {
-                                log::info!(
-                                    "refresh_sent shard_id={} channel={:?} connection_epoch={} asset_count={} retained_desired_count={}",
-                                    self.shard_id,
-                                    self.channel,
-                                    self.connection_epoch,
-                                    ids.len(),
-                                    retained_count,
-                                );
+                                for key in &keys {
+                                    log::info!(
+                                        "book_recovery_wire_sent asset_id={} recovery_epoch={} connection_epoch={} shard_id={} source=websocket ordinal={} retained_desired_count={}",
+                                        key.asset_id,
+                                        key.recovery_epoch,
+                                        key.connection_epoch,
+                                        key.shard_id,
+                                        key.barrier_ordinal,
+                                        retained_count,
+                                    );
+                                }
                                 let _ = completion.send(Ok(()));
                             } else {
+                                let failures = self.retry_recovery_keys(
+                                    &keys,
+                                    "Failed to send refreshed market subscription",
+                                );
+                                if !failures.is_empty() {
+                                    let _ = self.send(PolymarketWsMessage::BookRecoveryFailed(
+                                        failures,
+                                    ));
+                                }
                                 log::error!(
                                     "refresh_failed shard_id={} channel={:?} connection_epoch={} asset_count={} retained_desired_count={}",
                                     self.shard_id,
@@ -455,6 +658,30 @@ impl FeedHandler {
                                 )));
                             }
                         }
+                        HandlerCommand::RecoverySnapshot {
+                            snapshot,
+                            completion,
+                        } => {
+                            let previous = self
+                                .ingress_ordinal_state
+                                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |ordinal| {
+                                    ordinal.checked_add(1)
+                                })
+                                .expect("market ingress ordinal overflow");
+                            let result = match self.recovery.accept_rest_snapshot_current(
+                                snapshot,
+                                previous + 1,
+                                self.recovery_now(),
+                            ) {
+                                Some(batch) => self
+                                    .send(PolymarketWsMessage::BookRecoveryBatch(batch))
+                                    .map_err(anyhow::Error::msg),
+                                None => Err(anyhow::anyhow!(
+                                    "No active recovery accepts the REST snapshot"
+                                )),
+                            };
+                            let _ = completion.send(result);
+                        }
                         HandlerCommand::SubscribeUser => {
                             self.user_subscribed = true;
                             self.send_subscribe_user().await;
@@ -463,12 +690,58 @@ impl FeedHandler {
                 }
                 Some(raw) = self.raw_rx.recv() => {
                     match raw {
-                        Message::Text(text) => {
+                        TransportIngress::Market(messages) => {
+                            let msgs = messages
+                                .into_iter()
+                                .filter_map(|(ordinal, message)| {
+                                    let ingress = self.market_ingress(message, ordinal);
+                                    self.route_market_ingress(ingress)
+                                })
+                                .collect::<Vec<_>>();
+                            if msgs.is_empty() {
+                                continue;
+                            }
+                            if let Some(epoch) = self.awaiting_feed_resume_epoch.take() {
+                                log::info!(
+                                    "feed_resumed shard_id={} channel={:?} connection_epoch={}",
+                                    self.shard_id,
+                                    self.channel,
+                                    epoch,
+                                );
+                            }
+                            let mut iter = msgs.into_iter();
+                            let first = iter.next().expect("non-empty market message batch");
+                            self.message_buffer.extend(iter);
+                            return Some(first);
+                        }
+                        TransportIngress::Raw(Message::Text(text)) => {
                             if text == RECONNECTED {
                                 self.connection_epoch += 1;
                                 self.connection_epoch_state
                                     .store(self.connection_epoch, Ordering::SeqCst);
                                 self.market_subscription_initialized = false;
+                                let barrier_ordinal =
+                                    self.ingress_ordinal_state.load(Ordering::Acquire);
+                                let mut keys = self.recovery.resume_after_reconnect(
+                                    self.shard_id,
+                                    self.connection_epoch,
+                                    barrier_ordinal,
+                                    self.recovery_now(),
+                                );
+                                keys.extend(self.recovery.begin(
+                                    self.subscriptions.all_topics(),
+                                    self.connection_epoch,
+                                    self.shard_id,
+                                    barrier_ordinal,
+                                    self.recovery_now(),
+                                ));
+                                keys.sort_by_key(|key| key.asset_id);
+                                keys.dedup_by_key(|key| key.asset_id);
+                                if !keys.is_empty() {
+                                    let _ = self.send(PolymarketWsMessage::BookRecoveryStarted(
+                                        keys,
+                                    ));
+                                }
                                 self.resubscribe_all().await;
                                 return Some(PolymarketWsMessage::Reconnected);
                             }
@@ -495,14 +768,14 @@ impl FeedHandler {
                             self.message_buffer.extend(iter);
                             return Some(first);
                         }
-                        Message::Ping(data) => {
+                        TransportIngress::Raw(Message::Ping(data)) => {
                             if let Some(ref client) = self.client
                                 && let Err(e) = client.send_pong(data.to_vec()).await
                             {
                                 log::warn!("Failed to send pong: {e}");
                             }
                         }
-                        Message::Close(_) => {
+                        TransportIngress::Raw(Message::Close(_)) => {
                             log::debug!("WebSocket close frame received");
                             return None;
                         }
@@ -543,6 +816,9 @@ mod tests {
             Arc::new(AtomicU64::new(1)),
             1,
             1,
+            LiveBookRecovery::default(),
+            nautilus_common::live::dst::time::Instant::now(),
+            Arc::new(AtomicU64::new(0)),
         )
     }
 
@@ -576,7 +852,11 @@ mod tests {
 
         assert_eq!(messages.len(), 2);
 
-        let PolymarketWsMessage::Market(MarketWsMessage::PriceChange(quotes)) = &messages[0] else {
+        let PolymarketWsMessage::Market(MarketIngress {
+            message: MarketWsMessage::PriceChange(quotes),
+            ..
+        }) = &messages[0]
+        else {
             panic!("Expected first message to be a price change");
         };
         assert_eq!(
@@ -595,7 +875,10 @@ mod tests {
         assert_eq!(quote.best_bid.as_deref(), Some("0.36"));
         assert_eq!(quote.best_ask.as_deref(), Some("0.38"));
 
-        let PolymarketWsMessage::Market(MarketWsMessage::LastTradePrice(trade)) = &messages[1]
+        let PolymarketWsMessage::Market(MarketIngress {
+            message: MarketWsMessage::LastTradePrice(trade),
+            ..
+        }) = &messages[1]
         else {
             panic!("Expected second message to be a last trade price");
         };
@@ -620,7 +903,10 @@ mod tests {
 
         assert_eq!(messages.len(), 1);
 
-        let PolymarketWsMessage::Market(MarketWsMessage::LastTradePrice(trade)) = &messages[0]
+        let PolymarketWsMessage::Market(MarketIngress {
+            message: MarketWsMessage::LastTradePrice(trade),
+            ..
+        }) = &messages[0]
         else {
             panic!("Expected a last trade price");
         };

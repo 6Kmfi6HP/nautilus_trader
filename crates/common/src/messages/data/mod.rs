@@ -24,6 +24,7 @@ use nautilus_model::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod recovery;
 pub mod request;
 pub mod response;
 pub mod subscribe;
@@ -40,6 +41,9 @@ pub mod unsubscribe;
 pub const PARAMS_IS_PARENT: &str = "is_parent";
 
 // Re-exports
+pub use recovery::{
+    BookRecoveryBatch, BookRecoveryCommit, BookRecoveryCommitState, BookRecoveryCommitTicket,
+};
 pub use request::{
     RequestBars, RequestBookDeltas, RequestBookDepth, RequestBookSnapshot, RequestCustomData,
     RequestForwardPrices, RequestFundingRates, RequestInstrument, RequestInstruments, RequestJoin,

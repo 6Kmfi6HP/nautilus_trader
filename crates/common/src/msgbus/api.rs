@@ -67,7 +67,7 @@ use super::{
     DEFI_POOL_HANDLERS, DEFI_SWAP_HANDLERS,
 };
 use crate::messages::{
-    data::{DataCommand, DataResponse},
+    data::{BookRecoveryBatch, DataCommand, DataResponse},
     execution::{ExecutionReport, TradingCommand},
 };
 
@@ -178,6 +178,17 @@ pub fn register_data_response_endpoint(
     get_message_bus()
         .borrow_mut()
         .endpoints_data_responses
+        .register(endpoint, handler);
+}
+
+/// Registers an order book recovery handler at an endpoint (ownership-based).
+pub fn register_book_recovery_endpoint(
+    endpoint: MStr<Endpoint>,
+    handler: TypedIntoHandler<BookRecoveryBatch>,
+) {
+    get_message_bus()
+        .borrow_mut()
+        .endpoints_book_recovery
         .register(endpoint, handler);
 }
 
@@ -1029,6 +1040,25 @@ pub fn publish_deltas(topic: MStr<Topic>, deltas: &OrderBookDeltas) {
     forward_to_external_egress(topic, BusPayloadType::OrderBookDeltas, deltas);
 }
 
+/// Publishes order book deltas except to the handler with `excluded_handler_id`.
+pub fn publish_deltas_excluding(
+    topic: MStr<Topic>,
+    deltas: &OrderBookDeltas,
+    excluded_handler_id: Ustr,
+) {
+    publish_typed(
+        topic,
+        &DELTAS_HANDLERS,
+        |bus, handlers| {
+            bus.router_deltas.fill_matching_handlers(topic, handlers);
+            handlers.retain(|handler| handler.id() != excluded_handler_id);
+        },
+        deltas,
+    );
+
+    forward_to_external_egress(topic, BusPayloadType::OrderBookDeltas, deltas);
+}
+
 /// Publishes order book depth10 to subscribers on a topic.
 pub fn publish_depth10(topic: MStr<Topic>, depth: &OrderBookDepth10) {
     publish_typed(
@@ -1474,6 +1504,16 @@ pub fn send_data_response(endpoint: MStr<Endpoint>, response: DataResponse) {
         response,
         |bus| bus.endpoints_data_responses.get(endpoint),
         "send_data_response",
+    );
+}
+
+/// Sends an order book recovery batch to an endpoint, transferring ownership.
+pub fn send_book_recovery(endpoint: MStr<Endpoint>, batch: BookRecoveryBatch) {
+    send_endpoint_owned(
+        endpoint,
+        batch,
+        |bus| bus.endpoints_book_recovery.get(endpoint),
+        "send_book_recovery",
     );
 }
 

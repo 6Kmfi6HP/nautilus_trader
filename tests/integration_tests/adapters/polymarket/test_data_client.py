@@ -158,6 +158,7 @@ def _make_data_client(
     client._ws_client.subscribe = AsyncMock()
     client._ws_client.unsubscribe = AsyncMock()
     client._ws_client.disconnect = AsyncMock()
+    client._ws_client.complete_refresh = MagicMock(return_value=False)
 
     return client, provider
 
@@ -169,6 +170,52 @@ def test_handle_raw_ws_message_with_non_utf8_payload_does_not_raise(event_loop) 
 
     # Non-UTF8 bytes should still be safely logged on parser failure.
     client._handle_raw_ws_message(b"\xff")
+
+
+def test_only_live_websocket_snapshot_completes_refresh(event_loop) -> None:
+    client, _ = _make_data_client(event_loop)
+    instrument = _make_binary_option(
+        "0.01",
+        instrument_id=get_polymarket_instrument_id("0xMARKET", "0xASSET"),
+    )
+    client._cache.add_instrument(instrument)
+    snapshot = _build_snapshot(("0.50", "0.54", "0.56", "0.59"))
+
+    client._handle_book_snapshot(instrument=instrument, ws_message=snapshot)
+    client._ws_client.complete_refresh.assert_not_called()
+
+    client._handle_ws_message(snapshot)
+    client._ws_client.complete_refresh.assert_called_once_with("0xASSET")
+
+
+def test_empty_live_websocket_snapshot_does_not_complete_refresh(event_loop) -> None:
+    client, _ = _make_data_client(event_loop)
+    instrument = _make_binary_option(
+        "0.01",
+        instrument_id=get_polymarket_instrument_id("0xMARKET", "0xASSET"),
+    )
+    client._cache.add_instrument(instrument)
+    snapshot = PolymarketBookSnapshot(
+        market="0xMARKET",
+        asset_id="0xASSET",
+        bids=[],
+        asks=[],
+        timestamp="1700000000000",
+    )
+
+    client._handle_ws_message(snapshot)
+
+    assert instrument.id not in client._local_books
+    client._ws_client.complete_refresh.assert_not_called()
+
+
+def test_rejected_live_websocket_snapshot_does_not_complete_refresh(event_loop) -> None:
+    client, _ = _make_data_client(event_loop)
+    snapshot = _build_snapshot(("0.50", "0.54", "0.56", "0.59"))
+
+    client._handle_ws_message(snapshot)
+
+    client._ws_client.complete_refresh.assert_not_called()
 
 
 def test_tick_size_change_clears_book_and_marks_pending(event_loop) -> None:
