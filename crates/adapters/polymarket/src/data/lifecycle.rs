@@ -43,8 +43,8 @@ use crate::{
         messages::{PolymarketBookLevel, PolymarketBookSnapshot, PolymarketWsMessage},
         pool::RecoverySnapshotSubmissionOutcome,
         recovery::{
-            LiveBookRecovery, LiveBookRecoveryAction, LiveBookRecoverySource,
-            LiveBookRecoveryStatus, LiveBookRecoveryTerminal,
+            LiveBookRecovery, LiveBookRecoveryAction, LiveBookRecoveryStatus,
+            LiveBookRecoveryTerminal,
         },
     },
 };
@@ -129,6 +129,20 @@ fn current_epoch_status(
         .current_state(asset_id)
         .filter(|(key, _)| key.recovery_epoch == recovery_epoch)
         .map(|(_, status)| status)
+}
+
+fn rest_poll_owns_status(status: &LiveBookRecoveryStatus) -> bool {
+    !matches!(
+        status,
+        LiveBookRecoveryStatus::Quarantined { .. } | LiveBookRecoveryStatus::Cancelled { .. }
+    )
+}
+
+fn rest_poll_can_request(status: &LiveBookRecoveryStatus) -> bool {
+    matches!(
+        status,
+        LiveBookRecoveryStatus::AwaitingRest | LiveBookRecoveryStatus::AwaitingWebSocketAfterRest
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,15 +446,10 @@ impl PolymarketDataClient {
                                             asset_id.as_str(),
                                             poll.recovery_epoch,
                                         ) {
-                                            Some(
-                                                LiveBookRecoveryStatus::AwaitingRest
-                                                | LiveBookRecoveryStatus::AwaitingWebSocketAfterRest,
-                                            ) => true,
-                                            Some(LiveBookRecoveryStatus::AwaitingCommit {
-                                                source: LiveBookRecoverySource::Rest,
-                                                ..
-                                            }) => {
-                                                if poll.next_poll_at <= now {
+                                            Some(status) if rest_poll_owns_status(&status) => {
+                                                if !rest_poll_can_request(&status)
+                                                    && poll.next_poll_at <= now
+                                                {
                                                     poll.next_poll_at =
                                                         now.saturating_add(rest_poll_interval);
                                                 }
@@ -988,7 +997,10 @@ mod tests {
             gamma::PolymarketGammaHttpClient,
         },
         resolve::upsert_resolve_watch_entry_from_instrument,
-        websocket::{messages::PolymarketWsMessage, pool::PolymarketMarketConnectionPool},
+        websocket::{
+            messages::PolymarketWsMessage, pool::PolymarketMarketConnectionPool,
+            recovery::LiveBookRecoverySource,
+        },
     };
 
     fn make_client_for_reset_test() -> PolymarketDataClient {
@@ -1957,6 +1969,34 @@ mod tests {
         failing.mark_success(Duration::from_secs(16), poll_interval);
         assert_eq!(failing.next_poll_at, Duration::from_secs(21));
         assert_eq!(failing.error_backoff, Duration::from_secs(5));
+    }
+
+    #[rstest]
+    #[case(LiveBookRecoveryStatus::AwaitingRest)]
+    #[case(LiveBookRecoveryStatus::AwaitingWebSocketAfterRest)]
+    #[case(LiveBookRecoveryStatus::AwaitingSnapshot)]
+    #[case(LiveBookRecoveryStatus::Backoff {
+        retry_at: Duration::from_secs(30),
+    })]
+    #[case(LiveBookRecoveryStatus::AwaitingCommit {
+        snapshot_ordinal: 10,
+        source: LiveBookRecoverySource::Rest,
+    })]
+    #[case(LiveBookRecoveryStatus::AwaitingCommit {
+        snapshot_ordinal: 11,
+        source: LiveBookRecoverySource::WebSocket,
+    })]
+    fn rest_poll_owner_survives_all_current_epoch_commit_states(
+        #[case] status: LiveBookRecoveryStatus,
+    ) {
+        assert!(rest_poll_owns_status(&status));
+    }
+
+    #[rstest]
+    #[case(LiveBookRecoveryStatus::AwaitingRest)]
+    #[case(LiveBookRecoveryStatus::AwaitingWebSocketAfterRest)]
+    fn rest_poll_requests_only_in_fallback_states(#[case] status: LiveBookRecoveryStatus) {
+        assert!(rest_poll_can_request(&status));
     }
 
     #[rstest]

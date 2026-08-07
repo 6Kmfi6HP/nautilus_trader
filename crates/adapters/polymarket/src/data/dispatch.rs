@@ -597,7 +597,7 @@ fn handle_book_recovery_batch_with_commit_hook<F>(
                 for (asset_id, ts_event, shard_id, connection_epoch, ingress_ordinal) in
                     replay_regressions
                 {
-                    begin_timestamp_regression_recovery(
+                    drop_timestamp_regression(
                         vec![asset_id],
                         ts_event,
                         Some((
@@ -756,7 +756,7 @@ fn filter_regressing_live_book_message(
         return filtered;
     }
 
-    begin_timestamp_regression_recovery(stale_assets, ts_event, recovery, "prefilter");
+    drop_timestamp_regression(stale_assets, ts_event, recovery, "prefilter");
     filtered
 }
 
@@ -828,7 +828,7 @@ fn stage_quote_locked(
     }
 }
 
-fn begin_timestamp_regression_recovery(
+fn drop_timestamp_regression(
     mut asset_ids: Vec<String>,
     ts_event: nautilus_core::UnixNanos,
     recovery: Option<RecoveryFence<'_>>,
@@ -836,15 +836,35 @@ fn begin_timestamp_regression_recovery(
 ) {
     asset_ids.sort_unstable();
     asset_ids.dedup();
-    log::warn!(
-        "Dropping regressing Polymarket book message timestamp={ts_event} asset_ids={asset_ids:?} stage={stage}",
-    );
     if let Some((recovery, now, shard_id, connection_epoch, barrier_ordinal)) = recovery {
-        let started = recovery.begin(asset_ids, connection_epoch, shard_id, barrier_ordinal, now);
-        log::warn!(
-            "book_timestamp_regression_recovery_started asset_count={} shard_id={shard_id} connection_epoch={connection_epoch} barrier_ordinal={barrier_ordinal} stage={stage}",
-            started.len(),
+        let started = recovery.begin_regression_episode(
+            asset_ids.clone(),
+            connection_epoch,
+            shard_id,
+            barrier_ordinal,
+            now,
         );
+        if started.is_empty() {
+            log::debug!(
+                "book_timestamp_regression_dropped asset_count={} recovery_started=0 shard_id={shard_id} connection_epoch={connection_epoch} barrier_ordinal={barrier_ordinal} stage={stage}",
+                asset_ids.len(),
+            );
+        } else {
+            log::warn!(
+                "book_timestamp_regression_recovery_started asset_count={} timestamp={ts_event} shard_id={shard_id} connection_epoch={connection_epoch} barrier_ordinal={barrier_ordinal} stage={stage}",
+                started.len(),
+            );
+        }
+    } else {
+        log::warn!(
+            "Dropping regressing Polymarket book message timestamp={ts_event} asset_ids={asset_ids:?} stage={stage}",
+        );
+    }
+}
+
+fn note_live_timestamp_progress(asset_id: Ustr, recovery: Option<RecoveryFence<'_>>) {
+    if let Some((recovery, ..)) = recovery {
+        recovery.note_live_progress(asset_id.as_str());
     }
 }
 
@@ -1059,7 +1079,7 @@ fn handle_market_message_unchecked(
                 .is_some_and(|watermark| ts_event < watermark)
             {
                 drop(guard);
-                begin_timestamp_regression_recovery(
+                drop_timestamp_regression(
                     vec![snap.asset_id.to_string()],
                     ts_event,
                     recovery,
@@ -1085,6 +1105,7 @@ fn handle_market_message_unchecked(
                     }
                 }
             }
+            let has_parsed_quote = parsed_quote.is_some();
             let quote_emission = parsed_quote.map_or(QuoteEmission::Stored, |quote| {
                 stage_quote_locked(ctx, instrument_id, quote)
             });
@@ -1111,6 +1132,9 @@ fn handle_market_message_unchecked(
                 ctx.pending_snapshot_after_tick_change
                     .remove(&instrument_id);
                 log::info!("book_snapshot_barrier_released asset_count=1");
+            }
+            if book_seeded || has_parsed_quote {
+                note_live_timestamp_progress(snap.asset_id, recovery);
             }
             drop(guard);
         }
@@ -1171,7 +1195,7 @@ fn handle_market_message_unchecked(
                     );
                     if applied.regressed {
                         drop(guard);
-                        begin_timestamp_regression_recovery(
+                        drop_timestamp_regression(
                             vec![change.asset_id.to_string()],
                             ts_event,
                             recovery,
@@ -1197,7 +1221,7 @@ fn handle_market_message_unchecked(
                 );
                 if applied.regressed {
                     drop(guard);
-                    begin_timestamp_regression_recovery(
+                    drop_timestamp_regression(
                         vec![change.asset_id.to_string()],
                         ts_event,
                         recovery,
@@ -1210,6 +1234,7 @@ fn handle_market_message_unchecked(
                         log::error!("Failed to emit Polymarket quote data: {e}");
                     }
                 }
+                note_live_timestamp_progress(change.asset_id, recovery);
                 drop(guard);
             }
         }
@@ -4345,7 +4370,7 @@ mod tests {
         "90",
     ))]
     #[case::price_change(make_price_change_at("0xMARKET", "0xSTALE-LIVE", "0.49", "70", "90",))]
-    fn stale_live_book_message_is_fenced_and_opens_bounded_recovery(
+    fn stale_live_book_message_is_fenced_and_opens_one_bounded_recovery(
         #[case] stale_message: MarketWsMessage,
     ) {
         let asset_id = "0xSTALE-LIVE";
