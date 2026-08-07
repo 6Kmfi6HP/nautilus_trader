@@ -67,6 +67,22 @@ class PolymarketDataClientConfig(LiveDataClientConfig, frozen=True):
         The delay (seconds) prior to making a new websocket connection to allow non-initial subscriptions to arrive.
     ws_max_subscriptions_per_connection : PositiveInt, default 200
         The maximum number of subscriptions per WebSocket connection (Polymarket limit is 500).
+    book_recovery_snapshot_timeout_secs : PositiveInt, default 10
+        The timeout (seconds) for receiving a replacement WebSocket snapshot.
+    book_recovery_buffer_max_frames : PositiveInt, default 1024
+        The maximum number of WebSocket frames buffered during book recovery.
+    book_recovery_buffer_max_bytes : PositiveInt, default 4194304
+        The maximum total size (bytes) of WebSocket frames buffered during book recovery.
+    book_recovery_buffer_timeout_secs : PositiveInt, default 10
+        The maximum time (seconds) WebSocket frames may remain buffered during book recovery.
+    book_recovery_reconnect_backoff_secs : tuple[PositiveInt, ...], default (30, 60, 120, 240, 600)
+        The reconnect recovery retry backoff schedule in seconds.
+    book_recovery_rest_poll_interval_secs : PositiveInt, default 5
+        The interval (seconds) between successful REST recovery polls.
+    book_recovery_rest_poll_error_max_secs : PositiveInt, default 60
+        The maximum REST recovery poll backoff (seconds) after an error.
+    book_recovery_commit_timeout_secs : PositiveInt, default 10
+        The maximum wait (seconds) for a managed-cache recovery commit acknowledgment.
     update_instruments_interval_mins: PositiveInt or None, default 60
         The interval (minutes) between updating Polymarket instruments.
     compute_effective_deltas : bool, default False
@@ -117,6 +133,14 @@ class PolymarketDataClientConfig(LiveDataClientConfig, frozen=True):
     ws_connection_initial_delay_secs: PositiveFloat = 5
     ws_connection_delay_secs: PositiveFloat = 0.1
     ws_max_subscriptions_per_connection: PositiveInt = 200
+    book_recovery_snapshot_timeout_secs: PositiveInt = 10
+    book_recovery_buffer_max_frames: PositiveInt = 1_024
+    book_recovery_buffer_max_bytes: PositiveInt = 4 * 1024 * 1024
+    book_recovery_buffer_timeout_secs: PositiveInt = 10
+    book_recovery_reconnect_backoff_secs: tuple[PositiveInt, ...] = (30, 60, 120, 240, 600)
+    book_recovery_rest_poll_interval_secs: PositiveInt = 5
+    book_recovery_rest_poll_error_max_secs: PositiveInt = 60
+    book_recovery_commit_timeout_secs: PositiveInt = 10
     update_instruments_interval_mins: PositiveInt | None = 60
     subscribe_new_markets: bool = False
     compute_effective_deltas: bool = False
