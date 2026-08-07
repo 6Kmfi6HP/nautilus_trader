@@ -17,6 +17,7 @@ import asyncio
 import json
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from unittest.mock import call
 from unittest.mock import patch
 
 import pytest
@@ -26,6 +27,7 @@ from nautilus_trader.adapters.polymarket.websocket.client import PolymarketWebSo
 from nautilus_trader.adapters.polymarket.websocket.client import PolymarketWebSocketClient
 from nautilus_trader.adapters.polymarket.websocket.client import _idle_timeout_ms_for
 from nautilus_trader.common.component import LiveClock
+from nautilus_trader.core.nautilus_pyo3 import WebSocketClientError
 
 
 class TestPolymarketWebSocketClient:
@@ -349,6 +351,78 @@ class TestPolymarketWebSocketClientAsync:
         assert client._subscription_counts["token_123"] == 2
 
     @pytest.mark.asyncio
+    async def test_refresh_sends_wire_pair_without_changing_shared_refcount(self):
+        client = self.create_client()
+        client._subscriptions = ["token_123"]
+        client._subscription_counts = {"token_123": 3}
+        client._client_subscriptions[0] = ["token_123"]
+
+        mock_ws_client = MagicMock()
+        mock_ws_client.is_active.return_value = True
+        client._clients[0] = mock_ws_client
+
+        with patch.object(client, "_send", new_callable=AsyncMock) as mock_send:
+            await client.refresh("token_123")
+            await client.refresh("token_123")
+
+        assert mock_send.await_args_list == [
+            call(
+                0,
+                {"assets_ids": ["token_123"], "operation": "unsubscribe"},
+                raise_on_error=True,
+            ),
+            call(
+                0,
+                {
+                    "assets_ids": ["token_123"],
+                    "operation": "subscribe",
+                },
+                raise_on_error=True,
+            ),
+        ]
+        assert client._subscription_counts == {"token_123": 3}
+        assert client._subscriptions == ["token_123"]
+        assert client._client_subscriptions[0] == ["token_123"]
+
+    @pytest.mark.asyncio
+    async def test_refresh_rearms_only_after_replacement_snapshot(self):
+        client = self.create_client()
+        client._subscriptions = ["token_123"]
+        client._subscription_counts = {"token_123": 1}
+        client._client_subscriptions[0] = ["token_123"]
+
+        mock_ws_client = MagicMock()
+        mock_ws_client.is_active.return_value = True
+        client._clients[0] = mock_ws_client
+
+        with patch.object(client, "_send", new_callable=AsyncMock) as mock_send:
+            await client.refresh("token_123")
+            assert client.complete_refresh("token_123") is True
+            assert client.complete_refresh("token_123") is False
+            await client.refresh("token_123")
+
+        assert mock_send.await_count == 4
+
+    @pytest.mark.asyncio
+    async def test_refresh_propagates_send_error_and_allows_retry(self):
+        client = self.create_client()
+        client._subscriptions = ["token_123"]
+        client._subscription_counts = {"token_123": 1}
+        client._client_subscriptions[0] = ["token_123"]
+
+        mock_ws_client = MagicMock()
+        mock_ws_client.is_active.return_value = True
+        mock_ws_client.send_text = AsyncMock(side_effect=WebSocketClientError("send failed"))
+        client._clients[0] = mock_ws_client
+
+        with pytest.raises(WebSocketClientError, match="send failed"):
+            await client.refresh("token_123")
+
+        mock_ws_client.send_text = AsyncMock()
+        await client.refresh("token_123")
+        assert mock_ws_client.send_text.await_count == 2
+
+    @pytest.mark.asyncio
     async def test_unsubscribe_removes_subscription(self):
         client = self.create_client()
         client._subscriptions = ["token_123", "token_456"]
@@ -361,12 +435,14 @@ class TestPolymarketWebSocketClientAsync:
         mock_ws_client.is_closed.return_value = False
         mock_ws_client.disconnect = AsyncMock()
         client._clients[0] = mock_ws_client
+        client._refresh_pending.add("token_123")
 
         with patch.object(client, "_send", new_callable=AsyncMock):
             await client.unsubscribe("token_123")
 
         assert "token_123" not in client._subscriptions
         assert "token_123" not in client._client_subscriptions[0]
+        assert "token_123" not in client._refresh_pending
         # Client should NOT be disconnected since it still has subscriptions
         mock_ws_client.disconnect.assert_not_called()
 
@@ -439,11 +515,13 @@ class TestPolymarketWebSocketClientAsync:
 
         client._clients[0] = mock_ws_client_1
         client._clients[1] = mock_ws_client_2
+        client._refresh_pending.update(("token_1", "token_2"))
 
         await client.disconnect()
 
         mock_ws_client_1.disconnect.assert_called_once()
         mock_ws_client_2.disconnect.assert_called_once()
+        assert not client._refresh_pending
 
     @pytest.mark.asyncio
     async def test_disconnect_client_skips_already_disconnecting(self):

@@ -17,21 +17,23 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
 use nautilus_common::live::get_runtime;
 use nautilus_network::{
+    Message,
     mode::ConnectionMode,
     websocket::{
-        AuthTracker, SubscriptionState, TransportBackend, WebSocketClient, WebSocketConfig,
-        channel_message_handler, proxy::ProxyUrl,
+        AuthTracker, MessageHandler, SubscriptionState, TransportBackend, WebSocketClient,
+        WebSocketConfig, proxy::ProxyUrl,
     },
 };
 
 use super::{
-    handler::{FeedHandler, HandlerCommand},
-    messages::PolymarketWsMessage,
+    handler::{FeedHandler, HandlerCommand, TransportIngress, decode_market_messages},
+    messages::{PolymarketBookSnapshot, PolymarketWsMessage},
+    recovery::LiveBookRecovery,
 };
 use crate::common::{
     credential::Credential,
@@ -39,6 +41,7 @@ use crate::common::{
 };
 
 const POLYMARKET_HEARTBEAT_SECS: u64 = 30;
+static NEXT_SHARD_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Polymarket WebSocket channel: market data or authenticated user data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,17 +60,75 @@ fn idle_timeout_ms_for(channel: WsChannel) -> u64 {
     }
 }
 
+fn ordered_message_handler(
+    channel: WsChannel,
+    ingress_ordinal: Arc<AtomicU64>,
+) -> (
+    MessageHandler,
+    tokio::sync::mpsc::UnboundedReceiver<TransportIngress>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let handler: MessageHandler = Arc::new(move |message: Message| {
+        let legacy = match tokio_tungstenite::tungstenite::Message::try_from(message) {
+            Ok(legacy) => legacy,
+            Err(e) => {
+                log::debug!("Dropping message that failed legacy conversion: {e}");
+                return;
+            }
+        };
+
+        let ingress = match (&channel, &legacy) {
+            (WsChannel::Market, tokio_tungstenite::tungstenite::Message::Text(text))
+                if text.as_str() != nautilus_network::RECONNECTED =>
+            {
+                let messages = decode_market_messages(text);
+                let count = u64::try_from(messages.len()).expect("market frame exceeds u64");
+                if count == 0 {
+                    TransportIngress::Market(Vec::new())
+                } else {
+                    let previous = ingress_ordinal
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |ordinal| {
+                            ordinal.checked_add(count)
+                        })
+                        .expect("market ingress ordinal overflow");
+                    TransportIngress::Market(
+                        messages
+                            .into_iter()
+                            .enumerate()
+                            .map(|(offset, message)| {
+                                let offset =
+                                    u64::try_from(offset).expect("market frame exceeds u64");
+                                (previous + offset + 1, message)
+                            })
+                            .collect(),
+                    )
+                }
+            }
+            _ => TransportIngress::Raw(legacy),
+        };
+        if let Err(e) = tx.send(ingress) {
+            log::debug!("Failed to send ordered message to channel: {e}");
+        }
+    });
+    (handler, rx)
+}
+
 /// Lightweight handle for subscribing/unsubscribing to market data.
 ///
 /// `Clone` + `Send` safe for use in spawned async tasks.
 #[derive(Clone, Debug)]
 pub struct WsSubscriptionHandle {
     cmd_tx: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
+    new_market_discovery_enabled: Arc<AtomicBool>,
 }
 
 impl WsSubscriptionHandle {
     /// Sends a market subscribe command to the handler.
     pub async fn subscribe_market(&self, asset_ids: Vec<String>) -> anyhow::Result<()> {
+        if asset_ids.is_empty() {
+            self.new_market_discovery_enabled
+                .store(true, Ordering::SeqCst);
+        }
         self.cmd_tx
             .read()
             .await
@@ -84,6 +145,41 @@ impl WsSubscriptionHandle {
             .map_err(|e| anyhow::anyhow!("Failed to send UnsubscribeMarket: {e}"))
     }
 
+    /// Requests fresh snapshots without changing reconnect subscription intent.
+    pub async fn refresh_market(&self, asset_ids: Vec<String>) -> anyhow::Result<()> {
+        let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
+        self.cmd_tx
+            .read()
+            .await
+            .send(HandlerCommand::RefreshMarket {
+                asset_ids,
+                completion: completion_tx,
+            })
+            .map_err(|e| anyhow::anyhow!("Failed to send RefreshMarket: {e}"))?;
+        completion_rx
+            .await
+            .map_err(|e| anyhow::anyhow!("RefreshMarket handler closed: {e}"))?
+    }
+
+    /// Injects a recovery-only REST snapshot into the handler's ordered stream.
+    pub(crate) async fn recovery_snapshot(
+        &self,
+        snapshot: PolymarketBookSnapshot,
+    ) -> anyhow::Result<()> {
+        let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
+        self.cmd_tx
+            .read()
+            .await
+            .send(HandlerCommand::RecoverySnapshot {
+                snapshot,
+                completion: completion_tx,
+            })
+            .map_err(|e| anyhow::anyhow!("Failed to send RecoverySnapshot: {e}"))?;
+        completion_rx
+            .await
+            .map_err(|e| anyhow::anyhow!("RecoverySnapshot handler closed: {e}"))?
+    }
+
     // Constructs a handle around a raw command sender. Test-only: lets unit
     // tests observe the commands the handle emits without spinning up the real
     // feed handler.
@@ -91,6 +187,7 @@ impl WsSubscriptionHandle {
     pub(crate) fn from_sender(sender: tokio::sync::mpsc::UnboundedSender<HandlerCommand>) -> Self {
         Self {
             cmd_tx: Arc::new(tokio::sync::RwLock::new(sender)),
+            new_market_discovery_enabled: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -114,6 +211,12 @@ pub struct PolymarketWebSocketClient {
     // Survives disconnect() so that connect() can replay a prior subscribe_user() call.
     // Arc<AtomicBool> allows mutation from &self in subscribe_user().
     user_subscribed: Arc<AtomicBool>,
+    new_market_discovery_enabled: Arc<AtomicBool>,
+    connection_epoch: Arc<AtomicU64>,
+    ingress_ordinal: Arc<AtomicU64>,
+    shard_id: u64,
+    recovery: LiveBookRecovery,
+    recovery_origin: nautilus_common::live::dst::time::Instant,
     task_handle: Option<tokio::task::JoinHandle<()>>,
     subscribe_new_markets: bool,
     transport_backend: TransportBackend,
@@ -203,11 +306,38 @@ impl PolymarketWebSocketClient {
             subscriptions: SubscriptionState::new(':'),
             auth_tracker: AuthTracker::new(),
             user_subscribed: Arc::new(AtomicBool::new(false)),
+            new_market_discovery_enabled: Arc::new(AtomicBool::new(false)),
+            connection_epoch: Arc::new(AtomicU64::new(0)),
+            ingress_ordinal: Arc::new(AtomicU64::new(0)),
+            shard_id: NEXT_SHARD_ID.fetch_add(1, Ordering::Relaxed),
+            recovery: LiveBookRecovery::default(),
+            recovery_origin: nautilus_common::live::dst::time::Instant::now(),
             task_handle: None,
             subscribe_new_markets,
             transport_backend,
             proxy_url,
         }
+    }
+
+    pub(super) fn configure_recovery(
+        &mut self,
+        shard_id: u64,
+        connection_epoch: Arc<AtomicU64>,
+        recovery: LiveBookRecovery,
+        recovery_origin: nautilus_common::live::dst::time::Instant,
+    ) {
+        self.shard_id = shard_id;
+        self.connection_epoch = connection_epoch;
+        self.recovery = recovery;
+        self.recovery_origin = recovery_origin;
+    }
+
+    pub(super) fn connection_epoch_state(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.connection_epoch)
+    }
+
+    pub(super) fn ingress_ordinal_state(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.ingress_ordinal)
     }
 
     #[cfg(test)]
@@ -226,7 +356,8 @@ impl PolymarketWebSocketClient {
             return Ok(());
         }
 
-        let (message_handler, raw_rx) = channel_message_handler();
+        let (message_handler, raw_rx) =
+            ordered_message_handler(self.channel, Arc::clone(&self.ingress_ordinal));
         let cfg = self.websocket_config();
 
         let client =
@@ -240,6 +371,7 @@ impl PolymarketWebSocketClient {
 
         let client_mode = client.connection_mode_atomic();
         self.connection_mode = client_mode;
+        let connection_epoch = self.connection_epoch.fetch_add(1, Ordering::SeqCst) + 1;
 
         log::debug!("Polymarket WebSocket connected: {}", self.url);
 
@@ -253,11 +385,12 @@ impl PolymarketWebSocketClient {
         match self.channel {
             WsChannel::Market => {
                 let topics = self.subscriptions.all_topics();
+                if self.new_market_discovery_enabled.load(Ordering::SeqCst) {
+                    cmd_tx
+                        .send(HandlerCommand::SubscribeMarket(vec![]))
+                        .map_err(|e| anyhow::anyhow!("Failed to replay discovery: {e}"))?;
+                }
                 if !topics.is_empty() {
-                    log::debug!(
-                        "Replaying {} market subscription(s) onto new session",
-                        topics.len()
-                    );
                     cmd_tx
                         .send(HandlerCommand::SubscribeMarket(topics))
                         .map_err(|e| anyhow::anyhow!("Failed to replay SubscribeMarket: {e}"))?;
@@ -280,6 +413,12 @@ impl PolymarketWebSocketClient {
         let auth_tracker = self.auth_tracker.clone();
         let user_subscribed = self.user_subscribed.load(Ordering::Relaxed);
         let subscribe_new_markets = self.subscribe_new_markets;
+        let discovery_enabled = Arc::clone(&self.new_market_discovery_enabled);
+        let connection_epoch_state = Arc::clone(&self.connection_epoch);
+        let shard_id = self.shard_id;
+        let recovery = self.recovery.clone();
+        let recovery_origin = self.recovery_origin;
+        let ingress_ordinal_state = Arc::clone(&self.ingress_ordinal);
 
         let stream_handle = get_runtime().spawn(async move {
             let mut handler = FeedHandler::new(
@@ -293,6 +432,13 @@ impl PolymarketWebSocketClient {
                 auth_tracker,
                 user_subscribed,
                 subscribe_new_markets,
+                discovery_enabled,
+                connection_epoch_state,
+                connection_epoch,
+                shard_id,
+                recovery,
+                recovery_origin,
+                ingress_ordinal_state,
             );
 
             loop {
@@ -446,6 +592,10 @@ impl PolymarketWebSocketClient {
                 "subscribe_market() requires a market-channel client (created with new_market())"
             );
         }
+        if asset_ids.is_empty() {
+            self.new_market_discovery_enabled
+                .store(true, Ordering::SeqCst);
+        }
         self.cmd_tx
             .read()
             .await
@@ -472,6 +622,31 @@ impl PolymarketWebSocketClient {
             .await
             .send(HandlerCommand::UnsubscribeMarket(asset_ids))
             .map_err(|e| anyhow::anyhow!("Failed to send UnsubscribeMarket: {e}"))
+    }
+
+    /// Refresh assigned market assets without changing retained subscriptions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if called on a user-channel client or command delivery fails.
+    pub async fn refresh_market(&self, asset_ids: Vec<String>) -> anyhow::Result<()> {
+        if self.channel != WsChannel::Market {
+            anyhow::bail!(
+                "refresh_market() requires a market-channel client (created with new_market())"
+            );
+        }
+        let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
+        self.cmd_tx
+            .read()
+            .await
+            .send(HandlerCommand::RefreshMarket {
+                asset_ids,
+                completion: completion_tx,
+            })
+            .map_err(|e| anyhow::anyhow!("Failed to send RefreshMarket: {e}"))?;
+        completion_rx
+            .await
+            .map_err(|e| anyhow::anyhow!("RefreshMarket handler closed: {e}"))?
     }
 
     /// Authenticate and subscribe to the user channel.
@@ -501,6 +676,7 @@ impl PolymarketWebSocketClient {
     pub fn clone_subscription_handle(&self) -> WsSubscriptionHandle {
         WsSubscriptionHandle {
             cmd_tx: Arc::clone(&self.cmd_tx),
+            new_market_discovery_enabled: Arc::clone(&self.new_market_discovery_enabled),
         }
     }
 
@@ -531,7 +707,14 @@ impl PolymarketWebSocketClient {
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
+    use std::{
+        net::SocketAddr,
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
+        time::Duration,
+    };
 
     use axum::{
         Router,
@@ -540,12 +723,19 @@ mod tests {
         routing::get,
     };
     use nautilus_network::{
-        RECONNECTED,
+        Message, RECONNECTED,
         websocket::{TransportBackend, WebSocketConfig, proxy::ProxyUrl},
     };
     use rstest::rstest;
 
-    use super::{PolymarketWebSocketClient, WsChannel, idle_timeout_ms_for};
+    use super::{
+        PolymarketWebSocketClient, WsChannel, idle_timeout_ms_for, ordered_message_handler,
+    };
+    use crate::websocket::{
+        handler::TransportIngress,
+        messages::MarketWsMessage,
+        recovery::{AcceptSnapshotResult, LiveBookRecovery, MarketIngress},
+    };
 
     async fn handle_upgrade(ws: WebSocketUpgrade) -> Response {
         ws.on_upgrade(handle_socket)
@@ -581,6 +771,48 @@ mod tests {
         assert_eq!(idle_timeout_ms_for(channel), expected);
     }
 
+    #[tokio::test]
+    async fn queued_transport_snapshot_is_fenced_before_handler_drain() {
+        let ingress_ordinal = Arc::new(AtomicU64::new(0));
+        let (handler, mut rx) =
+            ordered_message_handler(WsChannel::Market, Arc::clone(&ingress_ordinal));
+        handler(Message::text(include_str!(
+            "../../test_data/ws_market_book_msg.json"
+        )));
+
+        let barrier_ordinal = ingress_ordinal.load(Ordering::Acquire);
+        assert_eq!(barrier_ordinal, 1);
+        let TransportIngress::Market(mut messages) = rx.recv().await.expect("queued market frame")
+        else {
+            panic!("expected decoded market ingress");
+        };
+        let (ordinal, message) = messages.pop().expect("snapshot message");
+        let MarketWsMessage::Book(snapshot) = &message else {
+            panic!("fixture must decode as a book snapshot");
+        };
+        let recovery = LiveBookRecovery::default();
+        let _ = recovery.begin(
+            vec![snapshot.asset_id.as_str().to_string()],
+            3,
+            7,
+            barrier_ordinal,
+            Duration::ZERO,
+        );
+
+        assert!(matches!(
+            recovery.accept_snapshot(
+                MarketIngress {
+                    message,
+                    shard_id: 7,
+                    connection_epoch: 3,
+                    ingress_ordinal: ordinal,
+                },
+                Duration::ZERO,
+            ),
+            AcceptSnapshotResult::Stale(_)
+        ));
+    }
+
     #[rstest]
     #[tokio::test]
     async fn connect_forwards_reconnected_message_to_receiver() {
@@ -607,6 +839,25 @@ mod tests {
             .disconnect()
             .await
             .expect("disconnect websocket client");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn empty_market_subscription_retains_discovery_intent() {
+        let client = PolymarketWebSocketClient::new_market(
+            Some("ws://127.0.0.1:1/ws".to_string()),
+            false,
+            TransportBackend::default(),
+        );
+
+        let result = client.subscribe_market(vec![]).await;
+
+        assert!(
+            result.is_err(),
+            "disconnected command sender must stay closed"
+        );
+        assert!(client.new_market_discovery_enabled.load(Ordering::SeqCst));
+        assert_eq!(client.subscription_count(), 0);
     }
 
     #[rstest]

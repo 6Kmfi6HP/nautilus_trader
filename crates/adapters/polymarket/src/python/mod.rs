@@ -285,6 +285,44 @@ fn extract_data_config_from_pyobject(
         .map(|value| value.extract::<usize>())
         .transpose()?
         .unwrap_or(default.ws_max_subscriptions);
+    let book_recovery_snapshot_timeout_secs =
+        getattr_optional(obj, "book_recovery_snapshot_timeout_secs")?
+            .map(|value| value.extract::<u64>())
+            .transpose()?
+            .unwrap_or(default.book_recovery_snapshot_timeout_secs);
+    let book_recovery_buffer_max_frames = getattr_optional(obj, "book_recovery_buffer_max_frames")?
+        .map(|value| value.extract::<usize>())
+        .transpose()?
+        .unwrap_or(default.book_recovery_buffer_max_frames);
+    let book_recovery_buffer_max_bytes = getattr_optional(obj, "book_recovery_buffer_max_bytes")?
+        .map(|value| value.extract::<usize>())
+        .transpose()?
+        .unwrap_or(default.book_recovery_buffer_max_bytes);
+    let book_recovery_buffer_timeout_secs =
+        getattr_optional(obj, "book_recovery_buffer_timeout_secs")?
+            .map(|value| value.extract::<u64>())
+            .transpose()?
+            .unwrap_or(default.book_recovery_buffer_timeout_secs);
+    let book_recovery_reconnect_backoff_secs =
+        getattr_optional(obj, "book_recovery_reconnect_backoff_secs")?
+            .map(|value| value.extract::<Vec<u64>>())
+            .transpose()?
+            .unwrap_or_else(|| default.book_recovery_reconnect_backoff_secs.clone());
+    let book_recovery_rest_poll_interval_secs =
+        getattr_optional(obj, "book_recovery_rest_poll_interval_secs")?
+            .map(|value| value.extract::<u64>())
+            .transpose()?
+            .unwrap_or(default.book_recovery_rest_poll_interval_secs);
+    let book_recovery_rest_poll_error_max_secs =
+        getattr_optional(obj, "book_recovery_rest_poll_error_max_secs")?
+            .map(|value| value.extract::<u64>())
+            .transpose()?
+            .unwrap_or(default.book_recovery_rest_poll_error_max_secs);
+    let book_recovery_commit_timeout_secs =
+        getattr_optional(obj, "book_recovery_commit_timeout_secs")?
+            .map(|value| value.extract::<u64>())
+            .transpose()?
+            .unwrap_or(default.book_recovery_commit_timeout_secs);
     let update_instruments_interval_mins = getattr_optional_option_u64(
         obj,
         "update_instruments_interval_mins",
@@ -355,6 +393,14 @@ fn extract_data_config_from_pyobject(
         http_timeout_secs,
         ws_timeout_secs,
         ws_max_subscriptions,
+        book_recovery_snapshot_timeout_secs,
+        book_recovery_buffer_max_frames,
+        book_recovery_buffer_max_bytes,
+        book_recovery_buffer_timeout_secs,
+        book_recovery_reconnect_backoff_secs,
+        book_recovery_rest_poll_interval_secs,
+        book_recovery_rest_poll_error_max_secs,
+        book_recovery_commit_timeout_secs,
         update_instruments_interval_mins,
         subscribe_new_markets,
         drop_quotes_missing_side,
@@ -580,6 +626,30 @@ mod tests {
             config_kwargs.set_item("ws_timeout_secs", 41).unwrap();
             config_kwargs.set_item("ws_max_subscriptions", 512).unwrap();
             config_kwargs
+                .set_item("book_recovery_snapshot_timeout_secs", 11)
+                .unwrap();
+            config_kwargs
+                .set_item("book_recovery_buffer_max_frames", 513)
+                .unwrap();
+            config_kwargs
+                .set_item("book_recovery_buffer_max_bytes", 4_194_305)
+                .unwrap();
+            config_kwargs
+                .set_item("book_recovery_buffer_timeout_secs", 12)
+                .unwrap();
+            config_kwargs
+                .set_item("book_recovery_reconnect_backoff_secs", vec![31, 61, 121])
+                .unwrap();
+            config_kwargs
+                .set_item("book_recovery_rest_poll_interval_secs", 6)
+                .unwrap();
+            config_kwargs
+                .set_item("book_recovery_rest_poll_error_max_secs", 61)
+                .unwrap();
+            config_kwargs
+                .set_item("book_recovery_commit_timeout_secs", 13)
+                .unwrap();
+            config_kwargs
                 .set_item("auto_load_missing_instruments", true)
                 .unwrap();
             config_kwargs
@@ -655,6 +725,17 @@ mod tests {
             );
             assert_eq!(rust_config.ws_timeout_secs, 41);
             assert_eq!(rust_config.ws_max_subscriptions, 512);
+            assert_eq!(rust_config.book_recovery_snapshot_timeout_secs, 11);
+            assert_eq!(rust_config.book_recovery_buffer_max_frames, 513);
+            assert_eq!(rust_config.book_recovery_buffer_max_bytes, 4_194_305);
+            assert_eq!(rust_config.book_recovery_buffer_timeout_secs, 12);
+            assert_eq!(
+                rust_config.book_recovery_reconnect_backoff_secs,
+                [31, 61, 121]
+            );
+            assert_eq!(rust_config.book_recovery_rest_poll_interval_secs, 6);
+            assert_eq!(rust_config.book_recovery_rest_poll_error_max_secs, 61);
+            assert_eq!(rust_config.book_recovery_commit_timeout_secs, 13);
             assert_eq!(
                 rust_config.proxy_url.as_deref(),
                 Some("http://proxy.example:18085")

@@ -36,17 +36,18 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     response::{Json, Response},
-    routing::get,
+    routing::{get, post},
 };
 use chrono::{Duration as ChronoDuration, Utc};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use nautilus_common::{
     clients::DataClient,
     live::runner::replace_data_event_sender,
     messages::{
         DataEvent, DataResponse,
         data::{
-            RequestBookSnapshot, RequestInstrument, RequestInstruments, RequestTrades,
+            BookRecoveryBatch, BookRecoveryCommit, RefreshBookSubscription, RequestBookSnapshot,
+            RequestInstrument, RequestInstruments, RequestTrades, SubscribeBookDeltas,
             SubscribeBookDepth10, SubscribeInstrument, SubscribeInstrumentClose,
             SubscribeInstrumentStatus, SubscribeQuotes, UnsubscribeInstrument,
         },
@@ -54,7 +55,10 @@ use nautilus_common::{
     testing::wait_until_async,
 };
 use nautilus_core::{UUID4, UnixNanos};
-use nautilus_model::{enums::BookType, identifiers::InstrumentId, instruments::InstrumentAny};
+use nautilus_model::{
+    data::Data as NautilusData, enums::BookType, identifiers::InstrumentId,
+    instruments::InstrumentAny,
+};
 use nautilus_network::{retry::RetryConfig, websocket::TransportBackend};
 use nautilus_polymarket::{
     common::consts::{POLYMARKET_CLIENT_ID, POLYMARKET_VENUE, WS_DEFAULT_SUBSCRIPTIONS},
@@ -119,8 +123,11 @@ struct TestServerState {
     gamma_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     gamma_request_count: Arc<AtomicUsize>,
     book_response: Arc<tokio::sync::Mutex<Option<Value>>>,
+    books_response: Arc<tokio::sync::Mutex<Option<Value>>>,
+    books_request_count: Arc<AtomicUsize>,
     trades_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     market_payloads: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    market_sender: Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<Message>>>>,
 }
 
 async fn handle_gamma_markets(State(state): State<TestServerState>) -> Json<Value> {
@@ -149,6 +156,17 @@ async fn handle_book(State(state): State<TestServerState>) -> Json<Value> {
     Json(body)
 }
 
+async fn handle_books(State(state): State<TestServerState>) -> Json<Value> {
+    state.books_request_count.fetch_add(1, Ordering::Relaxed);
+    let body = state
+        .books_response
+        .lock()
+        .await
+        .clone()
+        .unwrap_or_else(|| serde_json::json!([load_json("clob_book_response.json")]));
+    Json(body)
+}
+
 async fn handle_trades(State(state): State<TestServerState>) -> Json<Value> {
     let body = state
         .trades_response
@@ -166,24 +184,37 @@ async fn handle_market_upgrade(
     ws.on_upgrade(move |socket| handle_market_socket(socket, state))
 }
 
-async fn handle_market_socket(mut socket: WebSocket, state: TestServerState) {
-    while let Some(result) = socket.next().await {
-        let Ok(msg) = result else { break };
+async fn handle_market_socket(socket: WebSocket, state: TestServerState) {
+    let (mut outgoing, mut incoming) = socket.split();
+    let (sender, mut pushed) = tokio::sync::mpsc::unbounded_channel();
+    *state.market_sender.lock().await = Some(sender);
 
-        match msg {
-            Message::Text(text) => {
-                let Ok(payload) = serde_json::from_str::<Value>(&text) else {
-                    continue;
-                };
+    loop {
+        tokio::select! {
+            result = incoming.next() => {
+                let Some(Ok(msg)) = result else { break };
+                match msg {
+                    Message::Text(text) => {
+                        let Ok(payload) = serde_json::from_str::<Value>(&text) else {
+                            continue;
+                        };
 
-                if payload.get("type").and_then(Value::as_str) == Some("market")
-                    || payload.get("operation").and_then(Value::as_str).is_some()
-                {
-                    state.market_payloads.lock().await.push(payload);
+                        if payload.get("type").and_then(Value::as_str) == Some("market")
+                            || payload.get("operation").and_then(Value::as_str).is_some()
+                        {
+                            state.market_payloads.lock().await.push(payload);
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
             }
-            Message::Close(_) => break,
-            _ => {}
+            message = pushed.recv() => {
+                let Some(message) = message else { break };
+                if outgoing.send(message).await.is_err() {
+                    break;
+                }
+            }
         }
     }
 }
@@ -193,6 +224,7 @@ fn create_router(state: TestServerState) -> Router {
         .route("/markets", get(handle_gamma_markets))
         .route("/markets/keyset", get(handle_gamma_markets_keyset))
         .route("/book", get(handle_book))
+        .route("/books", post(handle_books))
         .route("/trades", get(handle_trades))
         .route("/ws/market", get(handle_market_upgrade))
         .with_state(state)
@@ -224,6 +256,17 @@ fn create_test_data_client_with_new_markets(
     PolymarketDataClient,
     tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
 ) {
+    create_test_data_client_with_config(addr, subscribe_new_markets, |_| {})
+}
+
+fn create_test_data_client_with_config(
+    addr: SocketAddr,
+    subscribe_new_markets: bool,
+    configure: impl FnOnce(&mut PolymarketDataClientConfig),
+) -> (
+    PolymarketDataClient,
+    tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     // Use replace_ rather than set_ so this test can run on a thread that
     // already had a sender installed by another test in the same harness.
@@ -241,7 +284,7 @@ fn create_test_data_client_with_new_markets(
         WS_DEFAULT_SUBSCRIPTIONS,
     );
 
-    let config = PolymarketDataClientConfig {
+    let mut config = PolymarketDataClientConfig {
         base_url_http: Some(base_url.clone()),
         base_url_ws: Some(format!("ws://{addr}/ws")),
         base_url_gamma: Some(base_url.clone()),
@@ -249,6 +292,7 @@ fn create_test_data_client_with_new_markets(
         subscribe_new_markets,
         ..PolymarketDataClientConfig::default()
     };
+    configure(&mut config);
     let client = PolymarketDataClient::new(
         *POLYMARKET_CLIENT_ID,
         config,
@@ -259,6 +303,44 @@ fn create_test_data_client_with_new_markets(
     );
 
     (client, rx)
+}
+
+async fn next_recovery_batch(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    timeout: Duration,
+) -> BookRecoveryBatch {
+    tokio::time::timeout(timeout, async {
+        loop {
+            match rx.recv().await {
+                Some(DataEvent::BookRecovery(batch)) => break batch,
+                Some(_) => {}
+                None => panic!("data event channel closed before recovery batch"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for recovery batch")
+}
+
+fn acknowledge_recovery(batch: BookRecoveryBatch, instrument_id: InstrumentId) {
+    batch
+        .commit_ticket
+        .try_claim()
+        .expect("claim recovery commit ticket");
+    batch
+        .commit_ticket
+        .complete_applied()
+        .expect("complete recovery commit ticket");
+    let commit = BookRecoveryCommit::Applied {
+        instrument_id,
+        recovery_epoch: batch.recovery_epoch,
+        connection_epoch: batch.connection_epoch,
+        ts_last: batch.expected_ts_last,
+    };
+    batch
+        .completion
+        .send(commit)
+        .expect("recovery ACK receiver dropped");
 }
 
 fn yes_instrument_id() -> InstrumentId {
@@ -883,6 +965,128 @@ async fn test_request_trades_returns_empty_response_at_offset_ceiling() {
 
     assert!(trades_response.is_some());
     assert!(trades_response.unwrap().data.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn silent_shard_uses_rest_recovery_then_accepts_websocket_snapshot_takeover() {
+    let state = TestServerState::default();
+    *state.gamma_response.lock().await = Some(serde_json::json!([gamma_market_request_fixture()]));
+
+    let mut rest_snapshot = load_json("clob_book_response.json");
+    rest_snapshot["asset_id"] = Value::String(TEST_TOKEN_ID_YES.to_string());
+    rest_snapshot["market"] = Value::String(TEST_CONDITION_ID.to_string());
+    rest_snapshot["timestamp"] = Value::String("1703875201000".to_string());
+    *state.books_response.lock().await = Some(serde_json::json!([rest_snapshot]));
+
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx) = create_test_data_client_with_config(addr, false, |config| {
+        config.book_recovery_snapshot_timeout_secs = 1;
+        config.book_recovery_buffer_timeout_secs = 5;
+        config.book_recovery_reconnect_backoff_secs = vec![1];
+        config.book_recovery_rest_poll_interval_secs = 1;
+        config.book_recovery_rest_poll_error_max_secs = 1;
+    });
+    let instrument_id = yes_instrument_id();
+
+    let request_id = UUID4::new();
+    client
+        .request_instrument(RequestInstrument::new(
+            instrument_id,
+            None,
+            None,
+            Some(*POLYMARKET_CLIENT_ID),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("prime cache");
+    let _ = collect_data_events_until_response(&mut rx, request_id, Duration::from_secs(5)).await;
+
+    client.connect().await.expect("connect");
+    client
+        .subscribe_book_deltas(SubscribeBookDeltas::new(
+            instrument_id,
+            BookType::L2_MBP,
+            Some(*POLYMARKET_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            true,
+            None,
+            None,
+        ))
+        .expect("subscribe book deltas");
+    client
+        .subscribe_quotes(SubscribeQuotes::new(
+            instrument_id,
+            Some(*POLYMARKET_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("subscribe quotes for ACK observation");
+    wait_for_market_payload_count(&state, 1, false, Duration::from_secs(5)).await;
+
+    client
+        .refresh_book_subscription(RefreshBookSubscription::new(
+            instrument_id,
+            Some(*POLYMARKET_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("refresh book subscription");
+
+    let rest_batch = next_recovery_batch(&mut rx, Duration::from_secs(10)).await;
+    assert_eq!(state.books_request_count.load(Ordering::Relaxed), 1);
+    acknowledge_recovery(rest_batch, instrument_id);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(DataEvent::Data(NautilusData::Quote(quote)))
+                    if quote.instrument_id == instrument_id =>
+                {
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("data event channel closed before REST recovery commit"),
+            }
+        }
+    })
+    .await
+    .expect("REST recovery commit was not observed");
+
+    let mut ws_snapshot = load_json("ws_market_book_msg.json");
+    ws_snapshot["asset_id"] = Value::String(TEST_TOKEN_ID_YES.to_string());
+    ws_snapshot["market"] = Value::String(TEST_CONDITION_ID.to_string());
+    ws_snapshot["timestamp"] = Value::String("1703875202000".to_string());
+    let sender = state
+        .market_sender
+        .lock()
+        .await
+        .clone()
+        .expect("active market connection sender");
+    sender
+        .send(Message::Text(
+            serde_json::json!([ws_snapshot]).to_string().into(),
+        ))
+        .expect("push WebSocket takeover snapshot");
+
+    let ws_batch = next_recovery_batch(&mut rx, Duration::from_secs(5)).await;
+    assert_ne!(
+        ws_batch.connection_epoch, 0,
+        "takeover batch must belong to the replacement WebSocket connection"
+    );
+    acknowledge_recovery(ws_batch, instrument_id);
+
+    client.disconnect().await.expect("disconnect");
 }
 
 #[rstest]

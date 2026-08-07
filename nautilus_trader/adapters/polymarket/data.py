@@ -43,6 +43,7 @@ from nautilus_trader.common.component import LiveClock
 from nautilus_trader.common.component import MessageBus
 from nautilus_trader.common.enums import LogColor
 from nautilus_trader.core.datetime import millis_to_nanos
+from nautilus_trader.data.messages import RefreshBookSubscription
 from nautilus_trader.data.messages import RequestBars
 from nautilus_trader.data.messages import RequestInstrument
 from nautilus_trader.data.messages import RequestInstruments
@@ -445,6 +446,16 @@ class PolymarketDataClient(LiveMarketDataClient):
             self._ws_client.add_subscription(token_id)
             self._schedule_delayed_connect()
 
+    async def _refresh_book_subscription(self, command: RefreshBookSubscription) -> None:
+        if not self.is_subscribed_order_book_deltas(command.instrument_id):
+            self._log.error(
+                f"Cannot refresh order book subscription for {command.instrument_id}: not subscribed",
+            )
+            return
+
+        token_id = get_polymarket_token_id(command.instrument_id)
+        await self._ws_client.refresh(token_id)
+
     async def _subscribe_quote_ticks(self, command: SubscribeQuoteTicks) -> None:
         if not await self._ensure_instrument_loaded(command.instrument_id):
             return
@@ -599,7 +610,8 @@ class PolymarketDataClient(LiveMarketDataClient):
             if instrument is None:
                 self._log.error(f"Cannot find instrument for {instrument_id}")
                 return
-            self._handle_book_snapshot(instrument=instrument, ws_message=msg)
+            if self._handle_book_snapshot(instrument=instrument, ws_message=msg):
+                self._ws_client.complete_refresh(msg.asset_id)
         elif isinstance(msg, PolymarketTrade):
             instrument_id = get_polymarket_instrument_id(msg.market, msg.asset_id)
             instrument = self._cache.instrument(instrument_id)
@@ -621,13 +633,13 @@ class PolymarketDataClient(LiveMarketDataClient):
         self,
         instrument: BinaryOption,
         ws_message: PolymarketBookSnapshot,
-    ) -> None:
+    ) -> bool:
         now_ns = self._clock.timestamp_ns()
         deltas = ws_message.parse_to_snapshot(instrument=instrument, ts_init=now_ns)
 
         if deltas is None:
             # Skip empty snapshots (can occur near market resolution)
-            return
+            return False
 
         if instrument.id in self._pending_snapshot_after_tick_change:
             self._pending_snapshot_after_tick_change.discard(instrument.id)
@@ -649,9 +661,11 @@ class PolymarketDataClient(LiveMarketDataClient):
                 self._log.warning(
                     f"Dropping QuoteTick for {instrument.id}: missing bid or ask prices in snapshot",
                 )
-                return
+                return True
             self._last_quotes[instrument.id] = quote
             self._handle_data(quote)
+
+        return True
 
     def _handle_deltas(self, instrument: BinaryOption, deltas: OrderBookDeltas) -> None:
         # Always maintain local book for quote generation

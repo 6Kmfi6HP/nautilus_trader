@@ -22,3 +22,4 @@ pub mod handler;
 pub mod messages;
 pub mod parse;
 pub mod pool;
+pub mod recovery;

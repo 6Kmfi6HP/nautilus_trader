@@ -27,7 +27,16 @@
 use std::sync::{Arc, Mutex as StdMutex};
 
 use dashmap::DashMap;
-use nautilus_common::{live::get_runtime, messages::DataEvent};
+use nautilus_common::{
+    live::get_runtime,
+    messages::{
+        DataEvent,
+        data::{
+            BookRecoveryBatch as ManagedBookRecoveryBatch, BookRecoveryCommit,
+            BookRecoveryCommitState,
+        },
+    },
+};
 use nautilus_core::{AtomicMap, AtomicSet, time::AtomicTime};
 use nautilus_model::{
     data::{
@@ -59,6 +68,9 @@ use crate::{
             parse_book_deltas, parse_book_snapshot, parse_quote_from_price_change,
             parse_quote_from_snapshot, parse_timestamp_ms, parse_trade_tick,
         },
+        recovery::{
+            LiveBookRecovery, LiveBookRecoveryAck, LiveBookRecoveryBatch, LiveBookRecoverySource,
+        },
     },
 };
 
@@ -79,6 +91,7 @@ impl Drop for NewMarketInflightGuard {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct WsMessageContext {
     pub(super) clock: &'static AtomicTime,
     pub(super) data_sender: tokio::sync::mpsc::UnboundedSender<DataEvent>,
@@ -141,13 +154,64 @@ fn new_market_fetch_condition_id(nm: &PolymarketNewMarket) -> Option<String> {
     None
 }
 
+#[cfg(test)]
 pub(super) fn handle_ws_message(message: PolymarketWsMessage, ctx: &WsMessageContext) {
+    handle_ws_message_inner(message, ctx, None);
+}
+
+pub(super) fn handle_ws_message_with_recovery(
+    message: PolymarketWsMessage,
+    ctx: &WsMessageContext,
+    recovery: &LiveBookRecovery,
+    recovery_now: std::time::Duration,
+) {
+    handle_ws_message_inner(message, ctx, Some((recovery, recovery_now)));
+}
+
+fn handle_ws_message_inner(
+    message: PolymarketWsMessage,
+    ctx: &WsMessageContext,
+    recovery: Option<(&LiveBookRecovery, std::time::Duration)>,
+) {
     match message {
-        PolymarketWsMessage::Market(market_msg) => {
-            handle_market_message(market_msg, ctx);
+        PolymarketWsMessage::Market(ingress) => {
+            handle_market_message(ingress.message, ctx);
         }
         PolymarketWsMessage::User(_) => {
             log::debug!("Ignoring user message on data client");
+        }
+        PolymarketWsMessage::BookRecoveryStarted(keys) => {
+            log::info!("book_recovery_started asset_count={}", keys.len());
+        }
+        PolymarketWsMessage::BookRecoveryBatch(batch) => {
+            let Some((recovery, recovery_now)) = recovery else {
+                log::error!("Dropping book recovery batch without recovery coordinator");
+                return;
+            };
+            handle_book_recovery_batch(batch, ctx, recovery.clone(), recovery_now);
+        }
+        PolymarketWsMessage::RefreshStarted(asset_ids) => {
+            let mut barrier_count = 0;
+            for asset_id in asset_ids {
+                if let Some(meta) = ctx.token_meta.get(&Ustr::from(asset_id.as_str())) {
+                    ctx.pending_snapshot_after_tick_change
+                        .insert(meta.instrument_id);
+                    barrier_count += 1;
+                }
+            }
+            log::debug!("legacy_refresh_barrier_started asset_count={barrier_count}");
+        }
+        PolymarketWsMessage::BookRecoveryFailed(failures) => {
+            for failure in failures {
+                log::warn!(
+                    "book_recovery_failed asset_id={} recovery_epoch={} shard_id={} connection_epoch={}: {}",
+                    failure.key.asset_id,
+                    failure.key.recovery_epoch,
+                    failure.key.shard_id,
+                    failure.key.connection_epoch,
+                    failure.reason,
+                );
+            }
         }
         PolymarketWsMessage::Reconnected => {
             log::info!("Polymarket WS reconnected");
@@ -164,6 +228,292 @@ pub(super) fn handle_ws_message(message: PolymarketWsMessage, ctx: &WsMessageCon
             ctx.rtds_feed
                 .request_reconcile(crate::rtds::ReconcileReason::EnsureConnected);
         }
+    }
+}
+
+fn handle_book_recovery_batch(
+    mut batch: LiveBookRecoveryBatch,
+    ctx: &WsMessageContext,
+    recovery: LiveBookRecovery,
+    recovery_now: std::time::Duration,
+) {
+    let snapshot_ordinal = batch.snapshot.ingress_ordinal;
+    let source = batch.source;
+    if batch.commit_ticket.state() != BookRecoveryCommitState::Pending {
+        log::debug!(
+            "Dropping superseded recovery batch asset_id={} recovery_epoch={} source={source:?}",
+            batch.key.asset_id,
+            batch.key.recovery_epoch,
+        );
+        return;
+    }
+    if source == LiveBookRecoverySource::Rest {
+        batch.buffered_deltas.clear();
+    }
+    batch
+        .buffered_deltas
+        .sort_by_key(|ingress| ingress.ingress_ordinal);
+    let MarketWsMessage::Book(snapshot) = &batch.snapshot.message else {
+        let _ = recovery.reject_commit(
+            &batch.key,
+            snapshot_ordinal,
+            source,
+            recovery_now,
+            "Recovery batch snapshot is not a book",
+        );
+        return;
+    };
+    let token_id = snapshot.asset_id;
+    let Some(meta) = ctx.token_meta.get(&token_id).map(|meta| *meta) else {
+        let _ = recovery.reject_commit(
+            &batch.key,
+            snapshot_ordinal,
+            source,
+            recovery_now,
+            "No instrument metadata for recovery asset",
+        );
+        return;
+    };
+    let instrument_id = meta.instrument_id;
+    let ts_init = ctx.clock.get_time_ns();
+    let mut recovered_deltas = match parse_book_snapshot(
+        snapshot,
+        instrument_id,
+        meta.price_precision,
+        meta.size_precision,
+        ts_init,
+    ) {
+        Ok(deltas) => deltas.deltas,
+        Err(e) => {
+            let _ = recovery.reject_commit(
+                &batch.key,
+                snapshot_ordinal,
+                source,
+                recovery_now,
+                e.to_string(),
+            );
+            return;
+        }
+    };
+
+    for ingress in &batch.buffered_deltas {
+        let MarketWsMessage::PriceChange(quotes) = &ingress.message else {
+            let _ = recovery.reject_commit(
+                &batch.key,
+                snapshot_ordinal,
+                source,
+                recovery_now,
+                "Recovery batch contains a non-delta buffered message",
+            );
+            return;
+        };
+        match parse_book_deltas(
+            quotes,
+            instrument_id,
+            meta.price_precision,
+            meta.size_precision,
+            ts_init,
+        ) {
+            Ok(mut deltas) => recovered_deltas.append(&mut deltas.deltas),
+            Err(e) => {
+                let _ = recovery.reject_commit(
+                    &batch.key,
+                    snapshot_ordinal,
+                    source,
+                    recovery_now,
+                    e.to_string(),
+                );
+                return;
+            }
+        }
+    }
+
+    for delta in &mut recovered_deltas {
+        delta.flags &= !(RecordFlag::F_LAST as u8);
+    }
+    recovered_deltas
+        .last_mut()
+        .expect("recovery snapshot always contains deltas")
+        .flags |= RecordFlag::F_LAST as u8;
+    let deltas = OrderBookDeltas::new(instrument_id, recovered_deltas);
+    let expected_ts_last = deltas.ts_event;
+    let mut recovered_book = ctx.order_books.get(&instrument_id).map_or_else(
+        || OrderBook::new(instrument_id, BookType::L2_MBP),
+        |book| book.value().clone(),
+    );
+    if let Err(e) = recovered_book.apply_deltas(&deltas) {
+        let _ = recovery.reject_commit(
+            &batch.key,
+            snapshot_ordinal,
+            source,
+            recovery_now,
+            e.to_string(),
+        );
+        return;
+    }
+
+    let key = batch.key.clone();
+    let snapshot = snapshot.clone();
+    let (managed_batch, completion) = ManagedBookRecoveryBatch::with_ticket(
+        deltas,
+        key.recovery_epoch,
+        key.connection_epoch,
+        expected_ts_last,
+        batch.commit_ticket.clone(),
+    );
+    if let Err(e) = ctx.data_sender.send(DataEvent::BookRecovery(managed_batch)) {
+        let _ = recovery.reject_commit(
+            &key,
+            snapshot_ordinal,
+            source,
+            recovery_now,
+            format!("Failed to send recovery batch: {e}"),
+        );
+        return;
+    }
+
+    let ctx = ctx.clone();
+    get_runtime().spawn(async move {
+        let commit = completion.await;
+        match commit {
+            Ok(BookRecoveryCommit::Applied {
+                instrument_id: ack_instrument_id,
+                recovery_epoch,
+                connection_epoch,
+                ts_last,
+            }) if ack_instrument_id == instrument_id
+                && recovery_epoch == key.recovery_epoch
+                && connection_epoch == key.connection_epoch
+                && ts_last == expected_ts_last =>
+            {
+                let Some(ack) = recovery.acknowledge(
+                    &key,
+                    snapshot_ordinal,
+                    source,
+                    recovery_now,
+                ) else {
+                    log::error!(
+                        "Ignoring managed-cache recovery ACK for inactive batch asset_id={} recovery_epoch={} source={source:?}",
+                        key.asset_id,
+                        key.recovery_epoch,
+                    );
+                    return;
+                };
+                let (release, takeover) = match ack {
+                    LiveBookRecoveryAck::Released(release) => (release, None),
+                    LiveBookRecoveryAck::Takeover { release, batch } => {
+                        (release, Some(batch))
+                    }
+                    LiveBookRecoveryAck::Discarded(failure) => {
+                        log::info!(
+                            "book_recovery_cancelled asset_id={} recovery_epoch={} connection_epoch={} shard_id={} source={source:?} ordinal={} reason={}",
+                            failure.key.asset_id,
+                            failure.key.recovery_epoch,
+                            failure.key.connection_epoch,
+                            failure.key.shard_id,
+                            snapshot_ordinal,
+                            failure.reason,
+                        );
+                        return;
+                    }
+                };
+                let replay_count = release.buffered_deltas.len();
+                log::info!(
+                    "book_recovery_cache_committed asset_id={} recovery_epoch={} connection_epoch={} shard_id={} source={source:?} ordinal={} buffered_count={}",
+                    key.asset_id,
+                    key.recovery_epoch,
+                    key.connection_epoch,
+                    key.shard_id,
+                    snapshot_ordinal,
+                    replay_count,
+                );
+                ctx.order_books.insert(instrument_id, recovered_book);
+                emit_recovery_snapshot_quote(&snapshot, meta, &ctx);
+                if ctx
+                    .pending_snapshot_after_tick_change
+                    .contains(&instrument_id)
+                {
+                    ctx.pending_snapshot_after_tick_change
+                        .remove(&instrument_id);
+                }
+                if source == LiveBookRecoverySource::WebSocket {
+                    for ingress in release.buffered_deltas {
+                        handle_market_message(ingress.message, &ctx);
+                    }
+                    log::info!(
+                        "book_recovery_replay_completed asset_id={} recovery_epoch={} connection_epoch={} shard_id={} source=websocket ordinal={} buffered_count={}",
+                        key.asset_id,
+                        key.recovery_epoch,
+                        key.connection_epoch,
+                        key.shard_id,
+                        snapshot_ordinal,
+                        replay_count,
+                    );
+                }
+                if let Some(batch) = takeover {
+                    handle_book_recovery_batch(*batch, &ctx, recovery, recovery_now);
+                }
+            }
+            Ok(BookRecoveryCommit::Rejected { reason, .. }) => {
+                let _ = recovery.reject_commit(
+                    &key,
+                    snapshot_ordinal,
+                    source,
+                    recovery_now,
+                    reason,
+                );
+            }
+            Ok(commit) => {
+                let _ = recovery.reject_commit(
+                    &key,
+                    snapshot_ordinal,
+                    source,
+                    recovery_now,
+                    format!("Mismatched managed-cache recovery ACK: {commit:?}"),
+                );
+            }
+            Err(e) => {
+                let _ = recovery.reject_commit(
+                    &key,
+                    snapshot_ordinal,
+                    source,
+                    recovery_now,
+                    format!("Managed-cache recovery ACK dropped: {e}"),
+                );
+            }
+        }
+    });
+}
+
+fn emit_recovery_snapshot_quote(
+    snapshot: &crate::websocket::messages::PolymarketBookSnapshot,
+    meta: TokenMeta,
+    ctx: &WsMessageContext,
+) {
+    let instrument_id = meta.instrument_id;
+    if !ctx.active_quote_subs.contains(&instrument_id) {
+        return;
+    }
+    let price_increment = {
+        let instruments = ctx.instruments.load();
+        let Some(instrument) = instruments.get(&instrument_id) else {
+            log::error!("No instrument for {instrument_id}");
+            return;
+        };
+        instrument.price_increment()
+    };
+    match parse_quote_from_snapshot(
+        snapshot,
+        instrument_id,
+        meta.price_precision,
+        meta.size_precision,
+        price_increment,
+        ctx.drop_quotes_missing_side,
+        ctx.clock.get_time_ns(),
+    ) {
+        Ok(Some(quote)) => emit_quote_if_changed(ctx, instrument_id, quote),
+        Ok(None) => {}
+        Err(e) => log::error!("Failed to parse recovery quote: {e}"),
     }
 }
 
@@ -246,7 +596,7 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
             {
                 ctx.pending_snapshot_after_tick_change
                     .remove(&instrument_id);
-                log::debug!("Resumed book for {instrument_id} after tick size change");
+                log::info!("book_snapshot_barrier_released asset_count=1");
             }
         }
 
@@ -298,7 +648,7 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                         .contains(&instrument_id)
                     {
                         log::debug!(
-                            "Dropping book deltas for {instrument_id}: awaiting snapshot after tick size change",
+                            "Dropping book deltas for {instrument_id}: awaiting replacement snapshot",
                         );
                     } else {
                         let mut parsed = Vec::with_capacity(changes.len());
@@ -812,6 +1162,7 @@ mod tests {
                 PolymarketQuote, PolymarketTickSizeChange,
             },
             pool::PolymarketMarketConnectionPool,
+            recovery::{AcceptSnapshotResult, LiveBookRecoveryAction, MarketIngress},
         },
     };
 
@@ -3294,6 +3645,52 @@ mod tests {
     }
 
     #[rstest]
+    fn superseded_rest_batch_is_dropped_before_managed_or_local_commit() {
+        let asset_id = "0xSUPERSEDED";
+        let recovery = LiveBookRecovery::default();
+        let _ = recovery.begin(vec![asset_id.to_string()], 3, 7, 10, StdDuration::ZERO);
+        assert!(matches!(
+            recovery
+                .poll_timeouts(StdDuration::from_secs(10))
+                .as_slice(),
+            [LiveBookRecoveryAction::ReconnectShard(_)]
+        ));
+        let key = recovery.resume_after_reconnect(7, 4, 20, StdDuration::from_secs(11))[0].clone();
+        assert!(matches!(
+            recovery
+                .poll_timeouts(StdDuration::from_secs(21))
+                .as_slice(),
+            [LiveBookRecoveryAction::RestFallback(_)]
+        ));
+        let MarketWsMessage::Book(rest_snapshot) =
+            make_snapshot("0xMARKET", asset_id, &[("0.49", "5"), ("0.51", "6")])
+        else {
+            panic!("snapshot helper must return a book");
+        };
+        let rest_batch = recovery
+            .accept_rest_snapshot(&key, rest_snapshot, 21, StdDuration::from_secs(22))
+            .expect("REST fallback accepts snapshot");
+        assert!(matches!(
+            recovery.accept_snapshot(
+                MarketIngress {
+                    message: make_snapshot("0xMARKET", asset_id, &[("0.48", "7"), ("0.52", "8")],),
+                    shard_id: 7,
+                    connection_epoch: 4,
+                    ingress_ordinal: 22,
+                },
+                StdDuration::from_secs(23),
+            ),
+            AcceptSnapshotResult::Commit(_)
+        ));
+
+        let (ctx, mut data_rx) = make_ws_ctx();
+        handle_book_recovery_batch(rest_batch, &ctx, recovery, StdDuration::from_secs(23));
+
+        assert!(data_rx.try_recv().is_err());
+        assert!(ctx.order_books.is_empty());
+    }
+
+    #[rstest]
     fn tick_size_change_clears_book_and_marks_pending() {
         let asset_id_str = "0xTOKEN";
         let token_ustr = Ustr::from(asset_id_str);
@@ -3357,6 +3754,42 @@ mod tests {
             !events.iter().any(|e| matches!(e, DataEvent::Data(_))),
             "tick size change must not emit Data events: {events:?}",
         );
+    }
+
+    #[rstest]
+    fn refresh_boundary_starts_barrier_before_replacement_snapshot() {
+        let asset_id = "0xREFRESH";
+        let market = "0xMARKET";
+        let (ctx, mut data_rx) = make_ws_ctx();
+        let inst = seed_instrument(&ctx, asset_id, Price::from("0.01"), Quantity::from("0.01"));
+        let instrument_id = inst.id();
+        ctx.active_delta_subs.insert(instrument_id);
+
+        handle_ws_message(
+            PolymarketWsMessage::RefreshStarted(vec![asset_id.to_string()]),
+            &ctx,
+        );
+        assert!(
+            ctx.pending_snapshot_after_tick_change
+                .contains(&instrument_id)
+        );
+
+        handle_market_message(make_price_change(market, asset_id, "0.50", "20"), &ctx);
+        assert!(data_rx.try_recv().is_err());
+
+        handle_market_message(
+            make_snapshot(
+                market,
+                asset_id,
+                &[("0.45", "5"), ("0.49", "10"), ("0.51", "8")],
+            ),
+            &ctx,
+        );
+        assert!(
+            !ctx.pending_snapshot_after_tick_change
+                .contains(&instrument_id)
+        );
+        assert!(ctx.order_books.contains_key(&instrument_id));
     }
 
     #[rstest]

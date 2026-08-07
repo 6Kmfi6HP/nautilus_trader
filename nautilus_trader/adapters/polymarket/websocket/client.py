@@ -115,6 +115,8 @@ class PolymarketWebSocketClient:
         self._is_connecting: dict[int, bool] = {}
         self._next_client_id: int = 0
         self._lock: asyncio.Lock = asyncio.Lock()
+        self._refresh_inflight: set[str] = set()
+        self._refresh_pending: set[str] = set()
 
     @property
     def url(self) -> str:
@@ -253,6 +255,7 @@ class PolymarketWebSocketClient:
 
                 if retry_client_id is None:
                     return
+
             else:
                 self._subscriptions.append(subscription)
                 client_id = self._get_client_id_for_new_subscription()
@@ -283,6 +286,48 @@ class PolymarketWebSocketClient:
         await self._send(client_id, msg)
         self._log.debug(f"ws-client {client_id}: Subscribed to {subscription}")
 
+    async def refresh(self, subscription: str) -> bool:
+        """
+        Refresh an active wire subscription without changing its ownership count.
+
+        Returns ``False`` when an earlier refresh is still awaiting its replacement
+        book snapshot. Transport failures are propagated so callers do not mistake a
+        failed refresh for a successful wire replacement.
+        """
+        async with self._lock:
+            if subscription in self._refresh_inflight or subscription in self._refresh_pending:
+                self._log.debug(f"Refresh already pending for {subscription}")
+                return False
+
+            if self._subscription_counts.get(subscription, 0) == 0:
+                raise ValueError(f"Cannot refresh {subscription}: not subscribed")
+
+            client_id = self._get_client_for_subscription(subscription)
+            client = self._clients.get(client_id)
+            if client_id == -1 or client is None or not client.is_active():
+                raise ConnectionError(f"Cannot refresh {subscription}: not connected")
+
+            unsubscribe = self._create_dynamic_unsubscribe_msg([subscription])
+            subscribe = self._create_dynamic_subscribe_msg([subscription])
+            self._refresh_inflight.add(subscription)
+            try:
+                await self._send(client_id, unsubscribe, raise_on_error=True)
+                await self._send(client_id, subscribe, raise_on_error=True)
+            finally:
+                self._refresh_inflight.discard(subscription)
+
+            self._refresh_pending.add(subscription)
+            return True
+
+    def complete_refresh(self, subscription: str) -> bool:
+        """Complete a refresh after a replacement snapshot arrives from the live stream."""
+        if subscription not in self._refresh_pending:
+            return False
+
+        self._refresh_pending.remove(subscription)
+        self._log.debug(f"Refresh completed for {subscription}")
+        return True
+
     async def unsubscribe(self, subscription: str) -> None:
         """
         Unsubscribe from a market or asset.
@@ -311,6 +356,8 @@ class PolymarketWebSocketClient:
 
             # Count is 1, so this is the last subscriber - actually unsubscribe
             self._subscription_counts.pop(subscription, None)
+            self._refresh_inflight.discard(subscription)
+            self._refresh_pending.discard(subscription)
 
             if subscription not in self._subscriptions:
                 self._log.warning(f"Cannot find subscription {subscription} in subscriptions list")
@@ -424,6 +471,9 @@ class PolymarketWebSocketClient:
         """
         Disconnect all clients from the server.
         """
+        async with self._lock:
+            self._refresh_inflight.clear()
+            self._refresh_pending.clear()
         await cancel_tasks_with_timeout(self._tasks, self._log)
 
         tasks = []
@@ -490,10 +540,18 @@ class PolymarketWebSocketClient:
                 "operation": "unsubscribe",
             }
 
-    async def _send(self, client_id: int, msg: dict[str, Any]) -> None:
+    async def _send(
+        self,
+        client_id: int,
+        msg: dict[str, Any],
+        *,
+        raise_on_error: bool = False,
+    ) -> None:
         client = self._clients.get(client_id)
         if client is None:
             self._log.warning(f"ws-client {client_id}: Cannot send message {msg}: not connected")
+            if raise_on_error:
+                raise ConnectionError(f"ws-client {client_id}: not connected")
             return
 
         self._log.debug(f"ws-client {client_id}: SENDING: {msg}")
@@ -502,6 +560,8 @@ class PolymarketWebSocketClient:
             await client.send_text(msgspec.json.encode(msg))
         except WebSocketClientError as e:
             self._log.warning(f"ws-client {client_id}: {e!s}")
+            if raise_on_error:
+                raise
 
     # Legacy compatibility methods (deprecated, for backwards compatibility)
 

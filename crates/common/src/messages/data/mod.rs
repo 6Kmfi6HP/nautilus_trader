@@ -24,6 +24,7 @@ use nautilus_model::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod recovery;
 pub mod request;
 pub mod response;
 pub mod subscribe;
@@ -40,6 +41,9 @@ pub mod unsubscribe;
 pub const PARAMS_IS_PARENT: &str = "is_parent";
 
 // Re-exports
+pub use recovery::{
+    BookRecoveryBatch, BookRecoveryCommit, BookRecoveryCommitState, BookRecoveryCommitTicket,
+};
 pub use request::{
     RequestBars, RequestBookDeltas, RequestBookDepth, RequestBookSnapshot, RequestCustomData,
     RequestForwardPrices, RequestFundingRates, RequestInstrument, RequestInstruments, RequestJoin,
@@ -51,10 +55,11 @@ pub use response::{
     QuotesResponse, TradesResponse,
 };
 pub use subscribe::{
-    SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth10, SubscribeBookSnapshots,
-    SubscribeCustomData, SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
-    SubscribeInstrumentClose, SubscribeInstrumentStatus, SubscribeInstruments, SubscribeMarkPrices,
-    SubscribeOptionChain, SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades,
+    RefreshBookSubscription, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth10,
+    SubscribeBookSnapshots, SubscribeCustomData, SubscribeFundingRates, SubscribeIndexPrices,
+    SubscribeInstrument, SubscribeInstrumentClose, SubscribeInstrumentStatus, SubscribeInstruments,
+    SubscribeMarkPrices, SubscribeOptionChain, SubscribeOptionGreeks, SubscribeQuotes,
+    SubscribeTrades,
 };
 pub use unsubscribe::{
     UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth10, UnsubscribeBookSnapshots,
@@ -94,6 +99,7 @@ pub enum SubscribeCommand {
     Instrument(SubscribeInstrument),
     Instruments(SubscribeInstruments),
     BookDeltas(SubscribeBookDeltas),
+    BookRefresh(RefreshBookSubscription),
     BookDepth10(SubscribeBookDepth10),
     BookSnapshots(SubscribeBookSnapshots),
     Quotes(SubscribeQuotes),
@@ -126,6 +132,7 @@ impl SubscribeCommand {
             Self::Instrument(cmd) => cmd.command_id,
             Self::Instruments(cmd) => cmd.command_id,
             Self::BookDeltas(cmd) => cmd.command_id,
+            Self::BookRefresh(cmd) => cmd.command_id,
             Self::BookDepth10(cmd) => cmd.command_id,
             Self::BookSnapshots(cmd) => cmd.command_id,
             Self::Quotes(cmd) => cmd.command_id,
@@ -147,6 +154,7 @@ impl SubscribeCommand {
             Self::Instrument(cmd) => cmd.client_id.as_ref(),
             Self::Instruments(cmd) => cmd.client_id.as_ref(),
             Self::BookDeltas(cmd) => cmd.client_id.as_ref(),
+            Self::BookRefresh(cmd) => cmd.client_id.as_ref(),
             Self::BookDepth10(cmd) => cmd.client_id.as_ref(),
             Self::BookSnapshots(cmd) => cmd.client_id.as_ref(),
             Self::Quotes(cmd) => cmd.client_id.as_ref(),
@@ -168,6 +176,7 @@ impl SubscribeCommand {
             Self::Instrument(cmd) => cmd.venue.as_ref(),
             Self::Instruments(cmd) => Some(&cmd.venue),
             Self::BookDeltas(cmd) => cmd.venue.as_ref(),
+            Self::BookRefresh(cmd) => cmd.venue.as_ref(),
             Self::BookDepth10(cmd) => cmd.venue.as_ref(),
             Self::BookSnapshots(cmd) => cmd.venue.as_ref(),
             Self::Quotes(cmd) => cmd.venue.as_ref(),
@@ -189,6 +198,7 @@ impl SubscribeCommand {
             Self::Instrument(cmd) => cmd.ts_init,
             Self::Instruments(cmd) => cmd.ts_init,
             Self::BookDeltas(cmd) => cmd.ts_init,
+            Self::BookRefresh(cmd) => cmd.ts_init,
             Self::BookDepth10(cmd) => cmd.ts_init,
             Self::BookSnapshots(cmd) => cmd.ts_init,
             Self::Quotes(cmd) => cmd.ts_init,
@@ -210,6 +220,7 @@ impl SubscribeCommand {
             Self::Instrument(cmd) => cmd.correlation_id,
             Self::Instruments(cmd) => cmd.correlation_id,
             Self::BookDeltas(cmd) => cmd.correlation_id,
+            Self::BookRefresh(cmd) => cmd.correlation_id,
             Self::BookDepth10(cmd) => cmd.correlation_id,
             Self::BookSnapshots(cmd) => cmd.correlation_id,
             Self::Quotes(cmd) => cmd.correlation_id,
@@ -231,6 +242,7 @@ impl SubscribeCommand {
             Self::Instrument(cmd) => cmd.params.as_ref(),
             Self::Instruments(cmd) => cmd.params.as_ref(),
             Self::BookDeltas(cmd) => cmd.params.as_ref(),
+            Self::BookRefresh(cmd) => cmd.params.as_ref(),
             Self::BookDepth10(cmd) => cmd.params.as_ref(),
             Self::BookSnapshots(cmd) => cmd.params.as_ref(),
             Self::Quotes(cmd) => cmd.params.as_ref(),

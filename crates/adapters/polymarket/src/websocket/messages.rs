@@ -248,8 +248,16 @@ pub enum UserWsMessage {
 /// Output message type from the Polymarket WebSocket handler.
 #[derive(Debug)]
 pub enum PolymarketWsMessage {
-    Market(MarketWsMessage),
+    Market(super::recovery::MarketIngress),
     User(UserWsMessage),
+    /// Legacy refresh notification retained until the dispatch owner adopts recovery batches.
+    RefreshStarted(Vec<String>),
+    /// Marks per-asset ordered stream boundaries for an atomic market refresh.
+    BookRecoveryStarted(Vec<super::recovery::LiveBookRecoveryKey>),
+    /// Carries a replacement snapshot and its ordered barrier deltas.
+    BookRecoveryBatch(super::recovery::LiveBookRecoveryBatch),
+    /// Reports terminal recovery failures before a managed-cache commit.
+    BookRecoveryFailed(Vec<super::recovery::LiveBookRecoveryFailure>),
     /// Emitted when the underlying WebSocket reconnects.
     Reconnected,
 }

@@ -73,14 +73,15 @@ use nautilus_common::{
     clock::Clock,
     logging::{RECV, RES},
     messages::data::{
-        BarsResponse, BookDeltasResponse, BookDepthResponse, CustomDataResponse, DataCommand,
-        DataResponse, ForwardPricesResponse, FundingRatesResponse, QuotesResponse, RequestBars,
-        RequestCommand, RequestForwardPrices, RequestJoin, RequestQuotes, RequestTrades,
-        SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth10, SubscribeBookSnapshots,
-        SubscribeCommand, SubscribeOptionChain, SubscribeQuotes, SubscribeTrades, TradesResponse,
-        UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth10, UnsubscribeBookSnapshots,
-        UnsubscribeCommand, UnsubscribeInstrumentStatus, UnsubscribeOptionChain,
-        UnsubscribeOptionGreeks, UnsubscribeQuotes, UnsubscribeTrades, is_parent_subscription,
+        BarsResponse, BookDeltasResponse, BookDepthResponse, BookRecoveryBatch, BookRecoveryCommit,
+        CustomDataResponse, DataCommand, DataResponse, ForwardPricesResponse, FundingRatesResponse,
+        QuotesResponse, RequestBars, RequestCommand, RequestForwardPrices, RequestJoin,
+        RequestQuotes, RequestTrades, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth10,
+        SubscribeBookSnapshots, SubscribeCommand, SubscribeOptionChain, SubscribeQuotes,
+        SubscribeTrades, TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas,
+        UnsubscribeBookDepth10, UnsubscribeBookSnapshots, UnsubscribeCommand,
+        UnsubscribeInstrumentStatus, UnsubscribeOptionChain, UnsubscribeOptionGreeks,
+        UnsubscribeQuotes, UnsubscribeTrades, is_parent_subscription,
     },
     msgbus::{
         self, BusPayloadType, ShareableMessageHandler, TypedHandler, TypedIntoHandler,
@@ -329,6 +330,16 @@ impl DataEngine {
             TypedIntoHandler::from(move |data: Data| {
                 if let Some(rc) = weak3.upgrade() {
                     rc.borrow_mut().process_data(data);
+                }
+            }),
+        );
+
+        let weak_recovery = weak.clone();
+        msgbus::register_book_recovery_endpoint(
+            MessagingSwitchboard::data_engine_process_book_recovery(),
+            TypedIntoHandler::from(move |batch: BookRecoveryBatch| {
+                if let Some(rc) = weak_recovery.upgrade() {
+                    rc.borrow_mut().process_book_recovery(batch);
                 }
             }),
         );
@@ -1018,6 +1029,14 @@ impl DataEngine {
 
         // Update internal engine state
         match &cmd {
+            SubscribeCommand::BookRefresh(cmd)
+                if !self.has_book_delta_subscriptions(&cmd.instrument_id) =>
+            {
+                anyhow::bail!(
+                    "Cannot refresh order book subscription for {}: not subscribed",
+                    cmd.instrument_id
+                );
+            }
             SubscribeCommand::BookDeltas(cmd) if !self.subscribe_book_deltas(cmd)? => {
                 return Ok(());
             }
@@ -1781,6 +1800,74 @@ impl DataEngine {
             #[cfg(feature = "defi")]
             Data::Defi(_) => unreachable!("handled before market data dispatch"),
         }
+    }
+
+    /// Applies a live order book recovery batch through its managed updater.
+    pub fn process_book_recovery(&mut self, batch: BookRecoveryBatch) {
+        self.data_count += 1;
+        let instrument_id = batch.deltas.instrument_id;
+        let recovery_epoch = batch.recovery_epoch;
+        let connection_epoch = batch.connection_epoch;
+
+        // Claim before any cache or fanout mutation. A source-side fence can cancel Pending;
+        // after Committing is observed, it must defer to this transaction's terminal state/ACK.
+        if let Err(state) = batch.commit_ticket.try_claim() {
+            let _ = batch.completion.send(BookRecoveryCommit::Rejected {
+                instrument_id,
+                recovery_epoch,
+                connection_epoch,
+                reason: format!(
+                    "Recovery commit ticket {} is {}",
+                    batch.commit_ticket.id(),
+                    state.as_str(),
+                ),
+            });
+            return;
+        }
+
+        let commit = match self.book_updaters.get(&instrument_id) {
+            Some(updater) => {
+                match updater.apply_recovery_batch(&batch.deltas, batch.expected_ts_last) {
+                    Ok(ts_last) => {
+                        let topic = switchboard::get_book_deltas_topic(instrument_id);
+                        msgbus::publish_deltas_excluding(topic, &batch.deltas, updater.id);
+                        BookRecoveryCommit::Applied {
+                            instrument_id,
+                            recovery_epoch,
+                            connection_epoch,
+                            ts_last,
+                        }
+                    }
+                    Err(e) => BookRecoveryCommit::Rejected {
+                        instrument_id,
+                        recovery_epoch,
+                        connection_epoch,
+                        reason: e.to_string(),
+                    },
+                }
+            }
+            None => BookRecoveryCommit::Rejected {
+                instrument_id,
+                recovery_epoch,
+                connection_epoch,
+                reason: format!("No managed BookUpdater for {instrument_id}"),
+            },
+        };
+
+        // Publish and cache work is complete before exposing a terminal ticket state or ACK.
+        let completion_result = match &commit {
+            BookRecoveryCommit::Applied { .. } => batch.commit_ticket.complete_applied(),
+            BookRecoveryCommit::Rejected { .. } => batch.commit_ticket.complete_rejected(),
+        };
+        if let Err(state) = completion_result {
+            log::error!(
+                "Recovery commit ticket {} could not complete from {}",
+                batch.commit_ticket.id(),
+                state.as_str(),
+            );
+        }
+
+        let _ = batch.completion.send(commit);
     }
 
     fn feed_option_greeks_to_pre_bootstrap_chain(&self, greeks: &OptionGreeks) {
@@ -5113,7 +5200,8 @@ fn streaming_payload_type(cmd: &SubscribeCommand) -> Option<BusPayloadType> {
         SubscribeCommand::OptionGreeks(_) => Some(BusPayloadType::OptionGreeks),
         SubscribeCommand::InstrumentStatus(_)
         | SubscribeCommand::InstrumentClose(_)
-        | SubscribeCommand::OptionChain(_) => None,
+        | SubscribeCommand::OptionChain(_)
+        | SubscribeCommand::BookRefresh(_) => None,
     }
 }
 
@@ -5782,4 +5870,296 @@ fn rebind_response_correlation(mut resp: DataResponse, new_id: UUID4) -> DataRes
         DataResponse::Bars(r) => r.correlation_id = new_id,
     }
     resp
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use std::cell::Cell;
+
+    use nautilus_common::{
+        clock::TestClock,
+        messages::data::{
+            BookRecoveryBatch, BookRecoveryCommit, BookRecoveryCommitState,
+            BookRecoveryCommitTicket,
+        },
+        msgbus::{MessageBus, TypedHandler},
+    };
+    use nautilus_model::{
+        data::{BookOrder, OrderBookDelta},
+        enums::{BookAction, BookType, OrderSide},
+        types::{Price, Quantity},
+    };
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    fn recovery_applies_once_and_acknowledges_after_fanout() {
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+        let (mut engine, cache, updater) = engine_with_managed_book(instrument_id);
+        let topic = switchboard::get_book_deltas_topic(instrument_id);
+        msgbus::subscribe_book_deltas(
+            topic.into(),
+            TypedHandler::new(updater.clone()),
+            Some(engine.msgbus_priority),
+        );
+
+        let deltas = recovery_deltas(instrument_id);
+        let expected_updates = deltas.deltas.len() as u64;
+        let (batch, completion) = BookRecoveryBatch::new(deltas, 7, 11, UnixNanos::from(202));
+        let completion = Rc::new(RefCell::new(completion));
+        let fanout_seen = Rc::new(Cell::new(false));
+        let fanout_seen_handler = fanout_seen.clone();
+        let completion_handler = completion.clone();
+        let observed_cache = cache.clone();
+        msgbus::subscribe_book_deltas(
+            topic.into(),
+            TypedHandler::from_with_id("recovery-observer", move |_deltas| {
+                let cache = observed_cache.borrow();
+                let book = cache.order_book(&instrument_id).unwrap();
+                assert_eq!(book.best_bid_price(), Some(Price::from("101.00")));
+                assert_eq!(book.best_ask_price(), Some(Price::from("102.00")));
+                assert!(
+                    completion_handler
+                        .borrow_mut()
+                        .try_recv()
+                        .unwrap()
+                        .is_none(),
+                    "recovery ACK must not precede downstream fanout",
+                );
+                fanout_seen_handler.set(true);
+            }),
+            None,
+        );
+
+        engine.process_book_recovery(batch);
+
+        let commit = completion
+            .borrow_mut()
+            .try_recv()
+            .unwrap()
+            .expect("recovery ACK should be immediately available");
+        assert!(fanout_seen.get(), "ACK must follow downstream fanout");
+        assert_eq!(
+            commit,
+            BookRecoveryCommit::Applied {
+                instrument_id,
+                recovery_epoch: 7,
+                connection_epoch: 11,
+                ts_last: UnixNanos::from(202),
+            }
+        );
+        let cache = cache.borrow();
+        let book = cache.order_book(&instrument_id).unwrap();
+        assert_eq!(book.update_count, 1 + expected_updates);
+        assert_eq!(book.best_bid_price(), Some(Price::from("101.00")));
+        assert_eq!(book.best_ask_price(), Some(Price::from("102.00")));
+        drop(cache);
+        msgbus::get_message_bus().borrow_mut().dispose();
+    }
+
+    #[rstest]
+    fn superseded_rest_finishing_after_ws_cannot_mutate_cache() {
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+        let (mut engine, cache, _) = engine_with_managed_book(instrument_id);
+        let rest_ticket = BookRecoveryCommitTicket::new();
+        let (rest_batch, mut rest_completion) = BookRecoveryBatch::with_ticket(
+            recovery_deltas(instrument_id),
+            7,
+            11,
+            UnixNanos::from(202),
+            rest_ticket.clone(),
+        );
+        rest_ticket.try_supersede().unwrap();
+        let ws_ticket = BookRecoveryCommitTicket::new();
+        let (ws_batch, mut ws_completion) = BookRecoveryBatch::with_ticket(
+            recovery_deltas(instrument_id),
+            7,
+            11,
+            UnixNanos::from(202),
+            ws_ticket.clone(),
+        );
+
+        engine.process_book_recovery(ws_batch);
+        let ws_commit = ws_completion
+            .try_recv()
+            .unwrap()
+            .expect("WebSocket recovery ACK should be available");
+        assert!(matches!(ws_commit, BookRecoveryCommit::Applied { .. }));
+        assert_eq!(ws_ticket.state(), BookRecoveryCommitState::Applied);
+        let update_count_after_ws = cache
+            .borrow()
+            .order_book(&instrument_id)
+            .unwrap()
+            .update_count;
+
+        engine.process_book_recovery(rest_batch);
+
+        let rest_commit = rest_completion
+            .try_recv()
+            .unwrap()
+            .expect("superseded REST recovery must receive a negative ACK");
+        let BookRecoveryCommit::Rejected { reason, .. } = rest_commit else {
+            panic!("superseded REST recovery must be rejected");
+        };
+        assert!(reason.contains("superseded"));
+        assert_eq!(rest_ticket.state(), BookRecoveryCommitState::Superseded);
+        let cache = cache.borrow();
+        let book = cache.order_book(&instrument_id).unwrap();
+        assert_eq!(book.update_count, update_count_after_ws);
+        assert_eq!(book.best_bid_price(), Some(Price::from("101.00")));
+        assert_eq!(book.best_ask_price(), Some(Price::from("102.00")));
+        drop(cache);
+        msgbus::get_message_bus().borrow_mut().dispose();
+    }
+
+    #[rstest]
+    fn duplicate_batch_with_applied_ticket_is_rejected_without_cache_mutation() {
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+        let (mut engine, cache, _) = engine_with_managed_book(instrument_id);
+        let ticket = BookRecoveryCommitTicket::new();
+        let (first_batch, mut first_completion) = BookRecoveryBatch::with_ticket(
+            recovery_deltas(instrument_id),
+            7,
+            11,
+            UnixNanos::from(202),
+            ticket.clone(),
+        );
+        let (duplicate_batch, mut duplicate_completion) = BookRecoveryBatch::with_ticket(
+            recovery_deltas(instrument_id),
+            7,
+            11,
+            UnixNanos::from(202),
+            ticket.clone(),
+        );
+
+        engine.process_book_recovery(first_batch);
+        assert!(matches!(
+            first_completion.try_recv().unwrap(),
+            Some(BookRecoveryCommit::Applied { .. })
+        ));
+        let update_count_after_first = cache
+            .borrow()
+            .order_book(&instrument_id)
+            .unwrap()
+            .update_count;
+
+        engine.process_book_recovery(duplicate_batch);
+
+        let duplicate_commit = duplicate_completion
+            .try_recv()
+            .unwrap()
+            .expect("duplicate recovery must receive a negative ACK");
+        let BookRecoveryCommit::Rejected { reason, .. } = duplicate_commit else {
+            panic!("duplicate recovery must be rejected");
+        };
+        assert!(reason.contains("applied"));
+        assert_eq!(ticket.state(), BookRecoveryCommitState::Applied);
+        assert_eq!(
+            cache
+                .borrow()
+                .order_book(&instrument_id)
+                .unwrap()
+                .update_count,
+            update_count_after_first,
+        );
+        msgbus::get_message_bus().borrow_mut().dispose();
+    }
+
+    #[rstest]
+    fn recovery_without_managed_updater_returns_negative_ack() {
+        reset_test_message_bus();
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+        seed_book(&mut book);
+        cache.borrow_mut().add_order_book(book).unwrap();
+        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let mut engine = DataEngine::new(clock, cache.clone(), None);
+        let (batch, mut completion) =
+            BookRecoveryBatch::new(recovery_deltas(instrument_id), 7, 11, UnixNanos::from(202));
+
+        engine.process_book_recovery(batch);
+
+        let commit = completion
+            .try_recv()
+            .unwrap()
+            .expect("recovery rejection should be immediately available");
+        let BookRecoveryCommit::Rejected {
+            instrument_id: rejected_instrument_id,
+            recovery_epoch,
+            connection_epoch,
+            reason,
+        } = commit
+        else {
+            panic!("missing updater must reject recovery");
+        };
+        assert_eq!(rejected_instrument_id, instrument_id);
+        assert_eq!(recovery_epoch, 7);
+        assert_eq!(connection_epoch, 11);
+        assert!(reason.contains("No managed BookUpdater"));
+        let cache = cache.borrow();
+        let book = cache.order_book(&instrument_id).unwrap();
+        assert_eq!(book.update_count, 1);
+        assert_eq!(book.ts_last, UnixNanos::from(100));
+        assert_eq!(book.best_bid_price(), Some(Price::from("100.00")));
+        drop(cache);
+        msgbus::get_message_bus().borrow_mut().dispose();
+    }
+
+    fn engine_with_managed_book(
+        instrument_id: InstrumentId,
+    ) -> (DataEngine, Rc<RefCell<Cache>>, Rc<BookUpdater>) {
+        reset_test_message_bus();
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+        seed_book(&mut book);
+        cache.borrow_mut().add_order_book(book).unwrap();
+        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let mut engine = DataEngine::new(clock, cache.clone(), None);
+        let updater = Rc::new(BookUpdater::new(&instrument_id, cache.clone(), false));
+        engine.book_updaters.insert(instrument_id, updater.clone());
+        (engine, cache, updater)
+    }
+
+    fn seed_book(book: &mut OrderBook) {
+        book.add(
+            BookOrder::new(OrderSide::Buy, Price::from("100.00"), Quantity::from(10), 1),
+            0,
+            1,
+            UnixNanos::from(100),
+        );
+    }
+
+    fn recovery_deltas(instrument_id: InstrumentId) -> OrderBookDeltas {
+        OrderBookDeltas::new(
+            instrument_id,
+            vec![
+                OrderBookDelta::clear(instrument_id, 2, UnixNanos::from(200), UnixNanos::from(200)),
+                OrderBookDelta::new(
+                    instrument_id,
+                    BookAction::Add,
+                    BookOrder::new(OrderSide::Buy, Price::from("101.00"), Quantity::from(5), 2),
+                    0,
+                    3,
+                    UnixNanos::from(201),
+                    UnixNanos::from(201),
+                ),
+                OrderBookDelta::new(
+                    instrument_id,
+                    BookAction::Add,
+                    BookOrder::new(OrderSide::Sell, Price::from("102.00"), Quantity::from(6), 3),
+                    0,
+                    4,
+                    UnixNanos::from(202),
+                    UnixNanos::from(202),
+                ),
+            ],
+        )
+    }
+
+    fn reset_test_message_bus() {
+        msgbus::get_message_bus().borrow_mut().dispose();
+        MessageBus::default().register_message_bus();
+    }
 }

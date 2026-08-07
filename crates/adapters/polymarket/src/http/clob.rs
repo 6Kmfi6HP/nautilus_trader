@@ -15,7 +15,12 @@
 
 //! Provides the HTTP client for the Polymarket CLOB REST API.
 
-use std::{collections::HashMap, result::Result as StdResult, str::from_utf8, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    result::Result as StdResult,
+    str::from_utf8,
+    sync::Arc,
+};
 
 use nautilus_core::{
     consts::NAUTILUS_USER_AGENT,
@@ -38,8 +43,9 @@ use crate::{
     http::{
         error::{Error, Result},
         models::{
-            ClobBookResponse, ClobMarketResponse, FeeRateResponse, PolymarketOpenOrder,
-            PolymarketOrder, PolymarketTradeReport, TickSizeResponse,
+            ClobBookRequest, ClobBookResponse, ClobBookSnapshotResponse, ClobMarketResponse,
+            FeeRateResponse, PolymarketOpenOrder, PolymarketOrder, PolymarketTradeReport,
+            TickSizeResponse,
         },
         query::{
             BalanceAllowance, BatchCancelResponse, CancelMarketOrdersParams, CancelResponse,
@@ -60,11 +66,13 @@ const PATH_BALANCE_ALLOWANCE: &str = "/balance-allowance";
 const PATH_BALANCE_ALLOWANCE_UPDATE: &str = "/balance-allowance/update";
 const PATH_POST_ORDER: &str = "/order";
 const PATH_POST_ORDERS: &str = "/orders";
+const PATH_BOOKS: &str = "/books";
 const PATH_CANCEL_ALL: &str = "/cancel-all";
 const PATH_CANCEL_MARKET_ORDERS: &str = "/cancel-market-orders";
 const PATH_HEARTBEATS: &str = "/heartbeats";
 
 const CLOB_CANCEL_BATCH_LIMIT: usize = 1_000;
+const CLOB_BOOK_BATCH_LIMIT: usize = 500;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -677,6 +685,35 @@ impl PolymarketClobPublicClient {
         }
     }
 
+    /// Fetches recovery snapshots for between 1 and 500 token IDs.
+    ///
+    /// Responses are validated and returned in the same order as `token_ids`.
+    pub async fn get_books(&self, token_ids: &[&str]) -> Result<Vec<ClobBookSnapshotResponse>> {
+        validate_book_batch(token_ids)?;
+
+        let requests = token_ids
+            .iter()
+            .map(|token_id| ClobBookRequest { token_id })
+            .collect::<Vec<_>>();
+        let body = serde_json::to_vec(&requests).map_err(Error::Serde)?;
+        let url = format!("{}{}", self.base_url, PATH_BOOKS);
+        let response = self
+            .client
+            .request(Method::POST, url, None, None, Some(body), None, None)
+            .await
+            .map_err(Error::from_http_client)?;
+
+        if !response.status.is_success() {
+            return Err(Error::from_status_code(
+                response.status.as_u16(),
+                &response.body,
+            ));
+        }
+
+        let books = serde_json::from_slice(&response.body).map_err(Error::Serde)?;
+        associate_book_responses(token_ids, books)
+    }
+
     /// Fetches a single market by condition ID from the CLOB API.
     pub async fn get_market(&self, condition_id: &str) -> Result<ClobMarketResponse> {
         let url = format!("{}/markets/{condition_id}", self.base_url);
@@ -735,6 +772,60 @@ impl PolymarketClobPublicClient {
 
         Ok(book)
     }
+}
+
+fn validate_book_batch(token_ids: &[&str]) -> Result<()> {
+    if !(1..=CLOB_BOOK_BATCH_LIMIT).contains(&token_ids.len()) {
+        return Err(Error::bad_request(format!(
+            "{PATH_BOOKS} batch length must be between 1 and {CLOB_BOOK_BATCH_LIMIT}, received {}",
+            token_ids.len(),
+        )));
+    }
+
+    let mut unique = HashSet::with_capacity(token_ids.len());
+    for token_id in token_ids {
+        if !unique.insert(*token_id) {
+            return Err(Error::bad_request(format!(
+                "{PATH_BOOKS} batch contains duplicate token_id '{token_id}'",
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn associate_book_responses(
+    token_ids: &[&str],
+    books: Vec<ClobBookSnapshotResponse>,
+) -> Result<Vec<ClobBookSnapshotResponse>> {
+    let expected = token_ids.iter().copied().collect::<HashSet<_>>();
+    let mut by_asset = HashMap::with_capacity(books.len());
+
+    for book in books {
+        if !expected.contains(book.asset_id.as_str()) {
+            return Err(Error::decode(format!(
+                "{PATH_BOOKS} response contains unexpected asset_id '{}'",
+                book.asset_id,
+            )));
+        }
+        let asset_id = book.asset_id.clone();
+        if by_asset.insert(asset_id.clone(), book).is_some() {
+            return Err(Error::decode(format!(
+                "{PATH_BOOKS} response contains duplicate asset_id '{asset_id}'",
+            )));
+        }
+    }
+
+    token_ids
+        .iter()
+        .map(|token_id| {
+            by_asset.remove(*token_id).ok_or_else(|| {
+                Error::decode(format!(
+                    "{PATH_BOOKS} response is missing asset_id '{token_id}'",
+                ))
+            })
+        })
+        .collect()
 }
 
 fn batch_cost(endpoint: &'static str, len: usize) -> Result<u32> {

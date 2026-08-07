@@ -45,6 +45,7 @@ static DATA_QUEUE_COMMAND_ENDPOINT: OnceLock<MStr<Endpoint>> = OnceLock::new();
 static DATA_EXECUTE_ENDPOINT: OnceLock<MStr<Endpoint>> = OnceLock::new();
 static DATA_PROCESS_ANY_ENDPOINT: OnceLock<MStr<Endpoint>> = OnceLock::new();
 static DATA_PROCESS_DATA_ENDPOINT: OnceLock<MStr<Endpoint>> = OnceLock::new();
+static DATA_PROCESS_BOOK_RECOVERY_ENDPOINT: OnceLock<MStr<Endpoint>> = OnceLock::new();
 static DATA_RESPONSE_ENDPOINT: OnceLock<MStr<Endpoint>> = OnceLock::new();
 static DATA_RESPONSE_TOPIC: OnceLock<MStr<Topic>> = OnceLock::new();
 static TIME_EVENT_TOPIC_MSTR: OnceLock<MStr<Topic>> = OnceLock::new();
@@ -137,6 +138,13 @@ macro_rules! define_switchboard {
             #[must_use]
             pub fn data_engine_process_data() -> MStr<Endpoint> {
                 *DATA_PROCESS_DATA_ENDPOINT.get_or_init(|| "DataEngine.process_data".into())
+            }
+
+            #[inline]
+            #[must_use]
+            pub fn data_engine_process_book_recovery() -> MStr<Endpoint> {
+                *DATA_PROCESS_BOOK_RECOVERY_ENDPOINT
+                    .get_or_init(|| "DataEngine.process_book_recovery".into())
             }
 
             #[cfg(feature = "defi")]

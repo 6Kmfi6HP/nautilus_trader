@@ -126,7 +126,7 @@ use super::{
 use crate::{
     enums::SerializationEncoding,
     messages::{
-        data::{DataCommand, DataResponse},
+        data::{BookRecoveryBatch, DataCommand, DataResponse},
         execution::{ExecutionReport, TradingCommand},
     },
 };
@@ -272,6 +272,7 @@ pub struct MessageBus {
     pub(crate) endpoints_trading_commands: IntoEndpointMap<TradingCommand>,
     pub(crate) endpoints_data_commands: IntoEndpointMap<DataCommand>,
     pub(crate) endpoints_data_responses: IntoEndpointMap<DataResponse>,
+    pub(crate) endpoints_book_recovery: IntoEndpointMap<BookRecoveryBatch>,
     pub(crate) endpoints_exec_reports: IntoEndpointMap<ExecutionReport>,
     pub(crate) endpoints_order_events: IntoEndpointMap<OrderEventAny>,
     pub(crate) endpoints_data: IntoEndpointMap<Data>,
@@ -367,6 +368,7 @@ impl MessageBus {
             endpoints_trading_commands: IntoEndpointMap::new(),
             endpoints_data_commands: IntoEndpointMap::new(),
             endpoints_data_responses: IntoEndpointMap::new(),
+            endpoints_book_recovery: IntoEndpointMap::new(),
             endpoints_exec_reports: IntoEndpointMap::new(),
             endpoints_order_events: IntoEndpointMap::new(),
             endpoints_data: IntoEndpointMap::new(),
@@ -548,6 +550,7 @@ impl MessageBus {
         self.endpoints_trading_commands.clear();
         self.endpoints_data_commands.clear();
         self.endpoints_data_responses.clear();
+        self.endpoints_book_recovery.clear();
         self.endpoints_exec_reports.clear();
         self.endpoints_order_events.clear();
         self.endpoints_data.clear();

@@ -40,11 +40,12 @@ use nautilus_common::{
     messages::{
         DataEvent,
         data::{
-            RequestBookSnapshot, RequestCustomData, RequestInstrument, RequestInstruments,
-            RequestTrades, SubscribeBookDeltas, SubscribeBookDepth10, SubscribeCustomData,
-            SubscribeInstrument, SubscribeInstrumentClose, SubscribeInstrumentStatus,
-            SubscribeInstruments, SubscribeQuotes, SubscribeTrades, UnsubscribeBookDeltas,
-            UnsubscribeCustomData, UnsubscribeInstrument, UnsubscribeQuotes, UnsubscribeTrades,
+            RefreshBookSubscription, RequestBookSnapshot, RequestCustomData, RequestInstrument,
+            RequestInstruments, RequestTrades, SubscribeBookDeltas, SubscribeBookDepth10,
+            SubscribeCustomData, SubscribeInstrument, SubscribeInstrumentClose,
+            SubscribeInstrumentStatus, SubscribeInstruments, SubscribeQuotes, SubscribeTrades,
+            UnsubscribeBookDeltas, UnsubscribeCustomData, UnsubscribeInstrument, UnsubscribeQuotes,
+            UnsubscribeTrades,
         },
     },
     msgbus::TypedHandler,
@@ -87,6 +88,7 @@ use crate::{
     resolve::ResolveWatchEntry,
     rtds::{PolymarketRtdsFeed, is_supported_rtds_data_type},
     websocket::pool::PolymarketMarketConnectionPool,
+    websocket::recovery::{LiveBookRecovery, LiveBookRecoveryConfig},
 };
 
 const NEW_MARKET_FETCH_MAX_CONCURRENCY_CAP: usize = 64;
@@ -95,6 +97,24 @@ pub(super) const NEW_MARKET_EMPTY_RECHECK_DELAY: Duration = Duration::from_milli
 
 fn clamp_new_market_fetch_max_concurrency(value: usize) -> usize {
     value.clamp(1, NEW_MARKET_FETCH_MAX_CONCURRENCY_CAP)
+}
+
+fn live_book_recovery_config(config: &PolymarketDataClientConfig) -> LiveBookRecoveryConfig {
+    let retry_backoff_secs = config
+        .book_recovery_reconnect_backoff_secs
+        .first()
+        .copied()
+        .unwrap_or(1)
+        .max(1);
+    LiveBookRecoveryConfig {
+        max_buffered_frames: config.book_recovery_buffer_max_frames.max(1),
+        max_buffered_bytes: config.book_recovery_buffer_max_bytes.max(1),
+        snapshot_timeout: Duration::from_secs(config.book_recovery_snapshot_timeout_secs.max(1)),
+        buffer_timeout: Duration::from_secs(config.book_recovery_buffer_timeout_secs.max(1)),
+        commit_timeout: Duration::from_secs(config.book_recovery_commit_timeout_secs.max(1)),
+        retry_backoff: Duration::from_secs(retry_backoff_secs),
+        max_snapshot_timeouts: 2,
+    }
 }
 
 /// Polymarket data client for live market data streaming.
@@ -113,6 +133,7 @@ pub struct PolymarketDataClient {
     clob_public_client: PolymarketClobPublicClient,
     data_api_client: PolymarketDataApiHttpClient,
     ws_client: PolymarketMarketConnectionPool,
+    book_recovery: LiveBookRecovery,
     is_connected: AtomicBool,
     cancellation_token: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
@@ -187,6 +208,8 @@ impl PolymarketDataClient {
             );
         }
         config.new_market_fetch_max_concurrency = fetch_max_concurrency;
+        ws_client.configure_book_recovery(live_book_recovery_config(&config));
+        let book_recovery = ws_client.book_recovery();
 
         let rtds_url = config.rtds_url();
         let rtds_transport_backend = config.transport_backend;
@@ -200,6 +223,7 @@ impl PolymarketDataClient {
             clob_public_client,
             data_api_client,
             ws_client,
+            book_recovery,
             is_connected: AtomicBool::new(false),
             cancellation_token: CancellationToken::new(),
             tasks: Vec::new(),
@@ -499,6 +523,33 @@ impl DataClient for PolymarketDataClient {
         }
 
         self.sync_ws_subscription(instrument_id);
+        Ok(())
+    }
+
+    fn refresh_book_subscription(&mut self, cmd: RefreshBookSubscription) -> anyhow::Result<()> {
+        let instrument_id = cmd.instrument_id;
+        self.ensure_live_subscription_allowed(instrument_id)?;
+        if !self.active_delta_subs.contains(&instrument_id) {
+            anyhow::bail!(
+                "Cannot refresh order book subscription for {instrument_id}: no active delta subscription"
+            );
+        }
+
+        let token_id_str = self.resolve_token_id(instrument_id)?;
+        let token_id = Ustr::from(token_id_str.as_str());
+        if !self.ws_open_tokens.contains(&token_id) {
+            anyhow::bail!(
+                "Cannot refresh order book subscription for {instrument_id}: market asset is not assigned"
+            );
+        }
+
+        let ws = self.ws_client.handle();
+        log::info!("refresh_requested asset_count=1");
+        get_runtime().spawn(async move {
+            if let Err(e) = ws.refresh_market(vec![token_id_str]).await {
+                log::error!("refresh_failed stage=pool asset_count=1 error={e}");
+            }
+        });
         Ok(())
     }
 

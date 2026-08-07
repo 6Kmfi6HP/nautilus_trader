@@ -49,7 +49,7 @@ use nautilus_polymarket::{
         TagFilter,
     },
     http::{
-        clob::{HeartbeatResponse, PolymarketClobHttpClient},
+        clob::{HeartbeatResponse, PolymarketClobHttpClient, PolymarketClobPublicClient},
         data_api::PolymarketDataApiHttpClient,
         error::Error,
         gamma::{PolymarketGammaHttpClient, PolymarketGammaRawHttpClient},
@@ -104,6 +104,7 @@ struct TestServerState {
     gamma_search_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     gamma_clob_token_responses: Arc<tokio::sync::Mutex<AHashMap<String, Value>>>,
     single_order_response: Arc<tokio::sync::Mutex<Option<Value>>>,
+    books_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     data_api_trade_pages: Arc<tokio::sync::Mutex<VecDeque<Value>>>,
     data_api_trade_query_log: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
 }
@@ -139,6 +140,7 @@ impl Default for TestServerState {
             gamma_search_response: Arc::new(tokio::sync::Mutex::new(None)),
             gamma_clob_token_responses: Arc::new(tokio::sync::Mutex::new(AHashMap::new())),
             single_order_response: Arc::new(tokio::sync::Mutex::new(None)),
+            books_response: Arc::new(tokio::sync::Mutex::new(None)),
             data_api_trade_pages: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
             data_api_trade_query_log: Arc::new(tokio::sync::Mutex::new(Vec::new())),
         }
@@ -180,6 +182,10 @@ fn create_data_api_client(addr: &SocketAddr) -> PolymarketDataApiHttpClient {
     PolymarketDataApiHttpClient::new(Some(format!("http://{addr}")), 5).unwrap()
 }
 
+fn create_clob_public_client(addr: &SocketAddr) -> PolymarketClobPublicClient {
+    PolymarketClobPublicClient::new(Some(format!("http://{addr}")), 5).unwrap()
+}
+
 fn create_gamma_client(addr: &SocketAddr) -> PolymarketGammaRawHttpClient {
     PolymarketGammaRawHttpClient::new(Some(format!("http://{addr}")), 5).unwrap()
 }
@@ -187,6 +193,17 @@ fn create_gamma_client(addr: &SocketAddr) -> PolymarketGammaRawHttpClient {
 fn create_gamma_domain_client(addr: &SocketAddr) -> PolymarketGammaHttpClient {
     PolymarketGammaHttpClient::new(Some(format!("http://{addr}")), 5, RetryConfig::default())
         .unwrap()
+}
+
+fn clob_book_response(asset_id: &str) -> Value {
+    json!({
+        "market": format!("0xmarket-{asset_id}"),
+        "asset_id": asset_id,
+        "hash": format!("0xhash-{asset_id}"),
+        "timestamp": "1786095600000",
+        "bids": [{"price": "0.48", "size": "100.00"}],
+        "asks": [{"price": "0.51", "size": "120.00"}]
+    })
 }
 
 fn gamma_market_with_slug(slug: &str, condition_id: &str, token_ids: [&str; 2]) -> Value {
@@ -324,6 +341,39 @@ async fn handle_post_orders(
         response_count
     ]))
     .into_response()
+}
+
+async fn handle_post_books(State(state): State<TestServerState>, body: Bytes) -> Response {
+    let Ok(value) = serde_json::from_slice::<Value>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    *state.last_body.lock().await = Some(value);
+    let response = state
+        .books_response
+        .lock()
+        .await
+        .clone()
+        .unwrap_or_else(|| {
+            json!([
+                {
+                    "market": "0xmarket-a",
+                    "asset_id": "token-a",
+                    "hash": "0xhash-a",
+                    "timestamp": "1786095600000",
+                    "bids": [{"price": "0.48", "size": "100.00"}],
+                    "asks": [{"price": "0.51", "size": "120.00"}]
+                },
+                {
+                    "market": "0xmarket-b",
+                    "asset_id": "token-b",
+                    "hash": "0xhash-b",
+                    "timestamp": "1786095600001",
+                    "bids": [{"price": "0.40", "size": "80.00"}],
+                    "asks": [{"price": "0.60", "size": "90.00"}]
+                }
+            ])
+        });
+    Json(response).into_response()
 }
 
 async fn handle_delete_order(
@@ -637,6 +687,7 @@ fn create_test_router(state: TestServerState) -> Router {
             "/orders",
             post(handle_post_orders).delete(handle_delete_orders),
         )
+        .route("/books", post(handle_post_books))
         .route("/cancel-all", delete(handle_cancel_all))
         .route("/cancel-market-orders", delete(handle_cancel_market))
         .route("/heartbeats", post(handle_heartbeat))
@@ -690,6 +741,168 @@ async fn test_get_orders_returns_orders() {
         orders[1].id,
         "0xbbbb000000000000000000000000000000000000000000000000000000000002"
     );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_get_books_posts_batch_and_preserves_recovery_metadata() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_clob_public_client(&addr);
+
+    let books = client
+        .get_books(&["token-a", "token-b"])
+        .await
+        .expect("batch books request");
+
+    assert_eq!(
+        state.last_body.lock().await.as_ref(),
+        Some(&json!([
+            {"token_id": "token-a"},
+            {"token_id": "token-b"}
+        ]))
+    );
+    assert_eq!(books.len(), 2);
+    assert_eq!(books[0].market, "0xmarket-a");
+    assert_eq!(books[0].asset_id, "token-a");
+    assert_eq!(books[0].timestamp, "1786095600000");
+    assert_eq!(books[0].hash, "0xhash-a");
+    assert_eq!(books[1].asset_id, "token-b");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_get_books_associates_reordered_responses_by_asset_id() {
+    let state = TestServerState::default();
+    *state.books_response.lock().await = Some(json!([
+        clob_book_response("token-b"),
+        clob_book_response("token-a")
+    ]));
+    let addr = start_mock_server(state).await;
+    let client = create_clob_public_client(&addr);
+
+    let books = client
+        .get_books(&["token-a", "token-b"])
+        .await
+        .expect("reordered batch books request");
+
+    assert_eq!(books[0].asset_id, "token-a");
+    assert_eq!(books[1].asset_id, "token-b");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_get_books_rejects_duplicate_response_asset_id() {
+    let state = TestServerState::default();
+    *state.books_response.lock().await = Some(json!([
+        clob_book_response("token-a"),
+        clob_book_response("token-a")
+    ]));
+    let addr = start_mock_server(state).await;
+    let client = create_clob_public_client(&addr);
+
+    let error = client
+        .get_books(&["token-a", "token-b"])
+        .await
+        .expect_err("duplicate response asset must fail");
+
+    assert!(error.to_string().contains("duplicate asset_id 'token-a'"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_get_books_rejects_missing_response_asset_id() {
+    let state = TestServerState::default();
+    *state.books_response.lock().await = Some(json!([clob_book_response("token-a")]));
+    let addr = start_mock_server(state).await;
+    let client = create_clob_public_client(&addr);
+
+    let error = client
+        .get_books(&["token-a", "token-b"])
+        .await
+        .expect_err("missing response asset must fail");
+
+    assert!(error.to_string().contains("missing asset_id 'token-b'"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_get_books_rejects_unexpected_response_asset_id() {
+    let state = TestServerState::default();
+    *state.books_response.lock().await = Some(json!([
+        clob_book_response("token-a"),
+        clob_book_response("token-c")
+    ]));
+    let addr = start_mock_server(state).await;
+    let client = create_clob_public_client(&addr);
+
+    let error = client
+        .get_books(&["token-a", "token-b"])
+        .await
+        .expect_err("unexpected response asset must fail");
+
+    assert!(error.to_string().contains("unexpected asset_id 'token-c'"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_get_books_rejects_batch_outside_venue_bounds() {
+    let client = PolymarketClobPublicClient::new(Some("http://127.0.0.1:1".to_string()), 1)
+        .expect("public client");
+
+    let empty_error = client
+        .get_books(&[])
+        .await
+        .expect_err("empty batch must fail");
+    let oversized = vec!["token"; 501];
+    let oversized_error = client
+        .get_books(&oversized)
+        .await
+        .expect_err("oversized batch must fail");
+
+    assert!(empty_error.to_string().contains("between 1 and 500"));
+    assert!(oversized_error.to_string().contains("between 1 and 500"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_get_books_rejects_duplicate_request_token_id() {
+    let client = PolymarketClobPublicClient::new(Some("http://127.0.0.1:1".to_string()), 1)
+        .expect("public client");
+
+    let error = client
+        .get_books(&["token-a", "token-a"])
+        .await
+        .expect_err("duplicate request token ID must fail");
+
+    assert!(error.to_string().contains("duplicate token_id 'token-a'"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_get_books_accepts_venue_batch_limit() {
+    let state = TestServerState::default();
+    let token_ids = (0..500)
+        .map(|index| format!("token-{index}"))
+        .collect::<Vec<_>>();
+    *state.books_response.lock().await = Some(Value::Array(
+        token_ids
+            .iter()
+            .map(|token_id| clob_book_response(token_id))
+            .collect(),
+    ));
+    let addr = start_mock_server(state).await;
+    let client = create_clob_public_client(&addr);
+    let token_refs = token_ids.iter().map(String::as_str).collect::<Vec<_>>();
+
+    let books = client
+        .get_books(&token_refs)
+        .await
+        .expect("500-item batch books request");
+
+    assert_eq!(books.len(), 500);
+    assert_eq!(books.first().unwrap().asset_id, "token-0");
+    assert_eq!(books.last().unwrap().asset_id, "token-499");
 }
 
 #[rstest]

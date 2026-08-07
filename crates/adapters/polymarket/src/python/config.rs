@@ -128,7 +128,7 @@ impl PolymarketDataClientConfig {
     /// and are skipped during serialization; they default to empty/`None` and must be
     /// installed programmatically after deserialization.
     #[new]
-    #[pyo3(signature = (instrument_config=None, base_url_http=None, base_url_ws=None, base_url_gamma=None, base_url_data_api=None, http_timeout_secs=None, ws_timeout_secs=None, ws_max_subscriptions=None, update_instruments_interval_mins=PY_OPTION_U64_MISSING_SENTINEL, subscribe_new_markets=None, auto_load_missing_instruments=None, auto_load_debounce_ms=None, auto_load_max_retries=None, auto_load_retry_delay_initial_secs=None, auto_load_retry_delay_max_secs=None, new_market_fetch_max_concurrency=None, resolve_poll_enabled=None, resolve_poll_interval_secs=None, resolve_poll_grace_secs=None, resolve_poll_max_wait_secs=None, base_url_rtds=None, transport_backend=None, drop_quotes_missing_side=None, proxy_url=None))]
+    #[pyo3(signature = (instrument_config=None, base_url_http=None, base_url_ws=None, base_url_gamma=None, base_url_data_api=None, http_timeout_secs=None, ws_timeout_secs=None, ws_max_subscriptions=None, update_instruments_interval_mins=PY_OPTION_U64_MISSING_SENTINEL, subscribe_new_markets=None, auto_load_missing_instruments=None, auto_load_debounce_ms=None, auto_load_max_retries=None, auto_load_retry_delay_initial_secs=None, auto_load_retry_delay_max_secs=None, new_market_fetch_max_concurrency=None, resolve_poll_enabled=None, resolve_poll_interval_secs=None, resolve_poll_grace_secs=None, resolve_poll_max_wait_secs=None, base_url_rtds=None, transport_backend=None, drop_quotes_missing_side=None, proxy_url=None, book_recovery_snapshot_timeout_secs=None, book_recovery_buffer_max_frames=None, book_recovery_buffer_max_bytes=None, book_recovery_buffer_timeout_secs=None, book_recovery_reconnect_backoff_secs=None, book_recovery_rest_poll_interval_secs=None, book_recovery_rest_poll_error_max_secs=None, book_recovery_commit_timeout_secs=None))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
         instrument_config: Option<PolymarketInstrumentProviderConfig>,
@@ -155,6 +155,14 @@ impl PolymarketDataClientConfig {
         transport_backend: Option<TransportBackend>,
         drop_quotes_missing_side: Option<bool>,
         proxy_url: Option<String>,
+        book_recovery_snapshot_timeout_secs: Option<u64>,
+        book_recovery_buffer_max_frames: Option<usize>,
+        book_recovery_buffer_max_bytes: Option<usize>,
+        book_recovery_buffer_timeout_secs: Option<u64>,
+        book_recovery_reconnect_backoff_secs: Option<Vec<u64>>,
+        book_recovery_rest_poll_interval_secs: Option<u64>,
+        book_recovery_rest_poll_error_max_secs: Option<u64>,
+        book_recovery_commit_timeout_secs: Option<u64>,
     ) -> PyResult<Self> {
         let default = Self::default();
 
@@ -169,6 +177,22 @@ impl PolymarketDataClientConfig {
             http_timeout_secs: http_timeout_secs.unwrap_or(default.http_timeout_secs),
             ws_timeout_secs: ws_timeout_secs.unwrap_or(default.ws_timeout_secs),
             ws_max_subscriptions: ws_max_subscriptions.unwrap_or(default.ws_max_subscriptions),
+            book_recovery_snapshot_timeout_secs: book_recovery_snapshot_timeout_secs
+                .unwrap_or(default.book_recovery_snapshot_timeout_secs),
+            book_recovery_buffer_max_frames: book_recovery_buffer_max_frames
+                .unwrap_or(default.book_recovery_buffer_max_frames),
+            book_recovery_buffer_max_bytes: book_recovery_buffer_max_bytes
+                .unwrap_or(default.book_recovery_buffer_max_bytes),
+            book_recovery_buffer_timeout_secs: book_recovery_buffer_timeout_secs
+                .unwrap_or(default.book_recovery_buffer_timeout_secs),
+            book_recovery_reconnect_backoff_secs: book_recovery_reconnect_backoff_secs
+                .unwrap_or(default.book_recovery_reconnect_backoff_secs),
+            book_recovery_rest_poll_interval_secs: book_recovery_rest_poll_interval_secs
+                .unwrap_or(default.book_recovery_rest_poll_interval_secs),
+            book_recovery_rest_poll_error_max_secs: book_recovery_rest_poll_error_max_secs
+                .unwrap_or(default.book_recovery_rest_poll_error_max_secs),
+            book_recovery_commit_timeout_secs: book_recovery_commit_timeout_secs
+                .unwrap_or(default.book_recovery_commit_timeout_secs),
             update_instruments_interval_mins: resolve_optional_u64_arg(
                 update_instruments_interval_mins,
                 default.update_instruments_interval_mins,
@@ -345,6 +369,101 @@ mod tests {
                 PolymarketDataClientConfig::default().update_instruments_interval_mins,
             );
             assert!(config.drop_quotes_missing_side);
+        });
+    }
+
+    #[rstest]
+    fn direct_pyo3_constructor_uses_book_recovery_defaults_when_omitted() {
+        Python::initialize();
+        Python::attach(|py| {
+            let config = construct_data_client_config(py, None, None);
+
+            assert_eq!(config.book_recovery_snapshot_timeout_secs, 10);
+            assert_eq!(config.book_recovery_buffer_max_frames, 1_024);
+            assert_eq!(config.book_recovery_buffer_max_bytes, 4 * 1024 * 1024);
+            assert_eq!(config.book_recovery_buffer_timeout_secs, 10);
+            assert_eq!(
+                config.book_recovery_reconnect_backoff_secs,
+                [30, 60, 120, 240, 600]
+            );
+            assert_eq!(config.book_recovery_rest_poll_interval_secs, 5);
+            assert_eq!(config.book_recovery_rest_poll_error_max_secs, 60);
+            assert_eq!(config.book_recovery_commit_timeout_secs, 10);
+        });
+    }
+
+    #[rstest]
+    fn direct_pyo3_constructor_sets_book_recovery_overrides() {
+        Python::initialize();
+        Python::attach(|py| {
+            let kwargs = PyDict::new(py);
+            kwargs
+                .set_item("book_recovery_snapshot_timeout_secs", 11)
+                .unwrap();
+            kwargs
+                .set_item("book_recovery_buffer_max_frames", 2_048)
+                .unwrap();
+            kwargs
+                .set_item("book_recovery_buffer_max_bytes", 8_388_608)
+                .unwrap();
+            kwargs
+                .set_item("book_recovery_buffer_timeout_secs", 12)
+                .unwrap();
+            kwargs
+                .set_item("book_recovery_reconnect_backoff_secs", [1, 3, 7])
+                .unwrap();
+            kwargs
+                .set_item("book_recovery_rest_poll_interval_secs", 6)
+                .unwrap();
+            kwargs
+                .set_item("book_recovery_rest_poll_error_max_secs", 61)
+                .unwrap();
+            kwargs
+                .set_item("book_recovery_commit_timeout_secs", 13)
+                .unwrap();
+
+            let config = construct_data_client_config(py, None, Some(&kwargs));
+
+            assert_eq!(config.book_recovery_snapshot_timeout_secs, 11);
+            assert_eq!(config.book_recovery_buffer_max_frames, 2_048);
+            assert_eq!(config.book_recovery_buffer_max_bytes, 8_388_608);
+            assert_eq!(config.book_recovery_buffer_timeout_secs, 12);
+            assert_eq!(config.book_recovery_reconnect_backoff_secs, [1, 3, 7]);
+            assert_eq!(config.book_recovery_rest_poll_interval_secs, 6);
+            assert_eq!(config.book_recovery_rest_poll_error_max_secs, 61);
+            assert_eq!(config.book_recovery_commit_timeout_secs, 13);
+        });
+    }
+
+    #[rstest]
+    fn direct_pyo3_config_exposes_book_recovery_getters_and_debug() {
+        Python::initialize();
+        Python::attach(|py| {
+            let config = py
+                .get_type::<PolymarketDataClientConfig>()
+                .call0()
+                .expect("construct PolymarketDataClientConfig");
+
+            assert_eq!(
+                config
+                    .getattr("book_recovery_snapshot_timeout_secs")
+                    .unwrap()
+                    .extract::<u64>()
+                    .unwrap(),
+                10,
+            );
+            assert_eq!(
+                config
+                    .getattr("book_recovery_reconnect_backoff_secs")
+                    .unwrap()
+                    .extract::<Vec<u64>>()
+                    .unwrap(),
+                [30, 60, 120, 240, 600],
+            );
+
+            let repr = config.repr().unwrap().to_string();
+            assert!(repr.contains("book_recovery_snapshot_timeout_secs"));
+            assert!(repr.contains("book_recovery_rest_poll_error_max_secs"));
         });
     }
 
