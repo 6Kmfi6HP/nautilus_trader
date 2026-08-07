@@ -241,17 +241,19 @@ fn handle_book_recovery_batch(
     recovery: LiveBookRecovery,
     recovery_now: std::time::Duration,
 ) {
-    handle_book_recovery_batch_with_commit_hook(batch, ctx, recovery, recovery_now, || {});
+    handle_book_recovery_batch_with_commit_hooks(batch, ctx, recovery, recovery_now, || {}, || {});
 }
 
-fn handle_book_recovery_batch_with_commit_hook<F>(
+fn handle_book_recovery_batch_with_commit_hooks<F, G>(
     mut batch: LiveBookRecoveryBatch,
     ctx: &WsMessageContext,
     recovery: LiveBookRecovery,
     recovery_now: std::time::Duration,
     after_candidate_commit: F,
+    after_replay_complete: G,
 ) where
     F: FnOnce(),
+    G: FnOnce() + Send + 'static,
 {
     let snapshot_ordinal = batch.snapshot.ingress_ordinal;
     let source = batch.source;
@@ -597,19 +599,13 @@ fn handle_book_recovery_batch_with_commit_hook<F>(
                 for (asset_id, ts_event, shard_id, connection_epoch, ingress_ordinal) in
                     replay_regressions
                 {
-                    drop_timestamp_regression(
-                        vec![asset_id],
-                        ts_event,
-                        Some((
-                            &recovery,
-                            recovery_now,
-                            shard_id,
-                            connection_epoch,
-                            ingress_ordinal,
-                        )),
-                        "recovery_replay",
+                    // A buffered replay is subordinate to the committed snapshot and cannot
+                    // diagnose a new outage. Regressing frames are stale by construction here.
+                    log::debug!(
+                        "book_timestamp_regression_dropped asset_count=1 recovery_started=0 timestamp={ts_event} asset_id={asset_id} shard_id={shard_id} connection_epoch={connection_epoch} ingress_ordinal={ingress_ordinal} stage=recovery_replay",
                     );
                 }
+                after_replay_complete();
                 if let Some(batch) = takeover {
                     handle_book_recovery_batch(*batch, &ctx, recovery, recovery_now);
                 }
@@ -4776,12 +4772,13 @@ mod tests {
             other => panic!("expected recovery batch, received {other:?}"),
         };
 
-        handle_book_recovery_batch_with_commit_hook(
+        handle_book_recovery_batch_with_commit_hooks(
             recovery_batch,
             &ctx,
             recovery.clone(),
             recovery_now,
             || handle_market_message_unchecked(waiting_live, &ctx, recovery_fence),
+            || {},
         );
 
         let DataEvent::BookRecovery(managed_batch) = data_rx
@@ -5043,6 +5040,107 @@ mod tests {
             ],
         );
         assert!(recovery.status(asset_id).is_none());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn regressing_recovery_replay_does_not_open_a_new_recovery_epoch() {
+        let asset_id = "0xRECOVERY-STALE-REPLAY";
+        let market = "0xMARKET";
+        let (ctx, mut data_rx) = make_ws_ctx();
+        let instrument =
+            seed_instrument(&ctx, asset_id, Price::from("0.01"), Quantity::from("0.01"));
+        let instrument_id = instrument.id();
+        ctx.active_delta_subs.insert(instrument_id);
+        ctx.active_quote_subs.insert(instrument_id);
+
+        let recovery = LiveBookRecovery::default();
+        let recovery_now = StdDuration::from_secs(1);
+        let _ = recovery.begin(vec![asset_id.to_string()], 3, 7, 10, StdDuration::ZERO);
+        let recovery_batch = match recovery.accept_snapshot(
+            MarketIngress {
+                message: make_snapshot_at(
+                    market,
+                    asset_id,
+                    &[("0.47", "50"), ("0.53", "60")],
+                    "100",
+                ),
+                shard_id: 7,
+                connection_epoch: 3,
+                ingress_ordinal: 11,
+            },
+            recovery_now,
+        ) {
+            AcceptSnapshotResult::Commit(batch) => batch,
+            other => panic!("expected recovery batch, received {other:?}"),
+        };
+        let (replay_done_tx, replay_done_rx) = tokio::sync::oneshot::channel();
+        handle_book_recovery_batch_with_commit_hooks(
+            recovery_batch,
+            &ctx,
+            recovery.clone(),
+            recovery_now,
+            || {},
+            move || {
+                let _ = replay_done_tx.send(());
+            },
+        );
+        let DataEvent::BookRecovery(managed_batch) = data_rx
+            .try_recv()
+            .expect("managed recovery candidate emitted")
+        else {
+            panic!("expected managed recovery candidate");
+        };
+
+        assert!(matches!(
+            recovery.buffer_delta(MarketIngress {
+                message: make_distinct_quoted_price_change_at(
+                    market, asset_id, "0.49", "7", "0.49", "0.52", "90",
+                ),
+                shard_id: 7,
+                connection_epoch: 3,
+                ingress_ordinal: 12,
+            }),
+            crate::websocket::recovery::BufferDeltaResult::Buffered
+        ));
+
+        managed_batch
+            .commit_ticket
+            .try_claim()
+            .expect("claim managed commit");
+        managed_batch
+            .commit_ticket
+            .complete_applied()
+            .expect("complete managed commit");
+        managed_batch
+            .completion
+            .send(BookRecoveryCommit::Applied {
+                instrument_id,
+                recovery_epoch: managed_batch.recovery_epoch,
+                connection_epoch: managed_batch.connection_epoch,
+                ts_last: managed_batch.expected_ts_last,
+            })
+            .expect("dispatch completion receiver remains active");
+
+        replay_done_rx
+            .await
+            .expect("recovery replay task reaches its terminal point");
+        assert!(recovery.status(asset_id).is_none());
+        let next = recovery.begin(
+            vec![asset_id.to_string()],
+            3,
+            7,
+            20,
+            StdDuration::from_secs(2),
+        );
+        assert_eq!(next[0].recovery_epoch, 2);
+        assert_eq!(
+            ctx.order_books
+                .get(&instrument_id)
+                .expect("recovery snapshot remains installed")
+                .ts_last,
+            UnixNanos::from(100_000_000),
+        );
     }
 
     #[rstest]
