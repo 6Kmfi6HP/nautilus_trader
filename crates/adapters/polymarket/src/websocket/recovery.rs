@@ -220,6 +220,7 @@ struct RecoveryRecord {
     buffered_deltas: Vec<MarketIngress>,
     buffered_bytes: usize,
     snapshot_timeouts: u32,
+    rest_fallback_started: bool,
     commit_ticket: Option<BookRecoveryCommitTicket>,
     rest_cut_ordinal: Option<u64>,
     pending_ws_takeover: Option<MarketIngress>,
@@ -230,6 +231,7 @@ struct RecoveryRecord {
 struct RecoveryState {
     next_epoch: IndexMap<Ustr, u64>,
     records: IndexMap<Ustr, RecoveryRecord>,
+    regression_episodes: IndexSet<Ustr>,
     pending_owner_rearms: IndexSet<Ustr>,
     pending_actions: Vec<LiveBookRecoveryAction>,
 }
@@ -292,6 +294,27 @@ impl LiveBookRecovery {
         now: Duration,
     ) -> Vec<LiveBookRecoveryKey> {
         let mut state = self.lock_state();
+        let (started, superseded) = Self::begin_locked(
+            &mut state,
+            asset_ids,
+            connection_epoch,
+            shard_id,
+            barrier_ordinal,
+            now,
+        );
+        drop(state);
+        self.publish_superseded(superseded);
+        started
+    }
+
+    fn begin_locked(
+        state: &mut RecoveryState,
+        asset_ids: Vec<String>,
+        connection_epoch: u64,
+        shard_id: u64,
+        barrier_ordinal: u64,
+        now: Duration,
+    ) -> (Vec<LiveBookRecoveryKey>, Vec<LiveBookRecoveryFailure>) {
         let mut asset_ids = asset_ids;
         asset_ids.sort_unstable();
         asset_ids.dedup();
@@ -359,6 +382,7 @@ impl LiveBookRecovery {
                     buffered_deltas: Vec::new(),
                     buffered_bytes: 0,
                     snapshot_timeouts: 0,
+                    rest_fallback_started: false,
                     commit_ticket: None,
                     rest_cut_ordinal: None,
                     pending_ws_takeover: None,
@@ -367,13 +391,53 @@ impl LiveBookRecovery {
             );
             started.push(key);
         }
-        drop(state);
+        (started, superseded)
+    }
+
+    fn publish_superseded(&self, superseded: Vec<LiveBookRecoveryFailure>) {
         for failure in superseded {
             let _ = self
                 .terminal_tx
                 .send(LiveBookRecoveryTerminal::Failed(failure));
         }
+    }
+
+    /// Starts at most one recovery for a sustained timestamp-regression episode.
+    #[must_use]
+    pub fn begin_regression_episode(
+        &self,
+        asset_ids: Vec<String>,
+        connection_epoch: u64,
+        shard_id: u64,
+        barrier_ordinal: u64,
+        now: Duration,
+    ) -> Vec<LiveBookRecoveryKey> {
+        let mut state = self.lock_state();
+        let mut newly_latched = asset_ids
+            .into_iter()
+            .map(|asset_id| Ustr::from(asset_id.as_str()))
+            .filter(|asset_id| state.regression_episodes.insert(*asset_id))
+            .map(|asset_id| asset_id.to_string())
+            .collect::<Vec<_>>();
+        newly_latched.sort_unstable();
+        let (started, superseded) = Self::begin_locked(
+            &mut state,
+            newly_latched,
+            connection_epoch,
+            shard_id,
+            barrier_ordinal,
+            now,
+        );
+        drop(state);
+        self.publish_superseded(superseded);
         started
+    }
+
+    /// Closes a timestamp-regression episode after real non-regressing live progress.
+    pub fn note_live_progress(&self, asset_id: &str) {
+        self.lock_state()
+            .regression_episodes
+            .shift_remove(&Ustr::from(asset_id));
     }
 
     /// Buffers a canonical per-asset price change in both active recovery phases.
@@ -829,9 +893,37 @@ impl LiveBookRecovery {
         {
             let _ = ticket.try_cancel();
         }
-        let action = schedule_retry(record, reason, now, self.config.retry_backoff);
-        state.pending_actions.push(action.clone());
-        Some(action)
+        if source == LiveBookRecoverySource::Rest {
+            clear_transient_state(record);
+            record.status = LiveBookRecoveryStatus::AwaitingRest;
+            record.started_at = now;
+            return None;
+        }
+
+        record.snapshot_timeouts = record.snapshot_timeouts.saturating_add(1);
+        let action = if record.snapshot_timeouts < self.config.max_snapshot_timeouts {
+            Some(schedule_retry(
+                record,
+                reason,
+                now,
+                self.config.retry_backoff,
+            ))
+        } else {
+            clear_transient_state(record);
+            record.status = LiveBookRecoveryStatus::AwaitingRest;
+            record.started_at = now;
+            (!record.rest_fallback_started).then(|| {
+                record.rest_fallback_started = true;
+                LiveBookRecoveryAction::RestFallback(LiveBookRecoveryFailure {
+                    key: record.key.clone(),
+                    reason,
+                })
+            })
+        };
+        if let Some(action) = &action {
+            state.pending_actions.push(action.clone());
+        }
+        action
     }
 
     /// Moves the exact still-desired recovery into adapter-owned reconnect backoff.
@@ -946,12 +1038,12 @@ impl LiveBookRecovery {
         asset_id: &str,
         reason: impl Into<String>,
     ) -> Option<LiveBookRecoveryFailure> {
-        let key = self
-            .lock_state()
-            .records
-            .get(&Ustr::from(asset_id))?
-            .key
-            .clone();
+        let key = {
+            let mut state = self.lock_state();
+            let asset_id = Ustr::from(asset_id);
+            state.regression_episodes.shift_remove(&asset_id);
+            state.records.get(&asset_id)?.key.clone()
+        };
         match self.cancel(&key, reason)? {
             LiveBookRecoveryAction::Cancelled(failure) => Some(failure),
             _ => unreachable!("cancel returns only Cancelled actions"),
@@ -1135,7 +1227,11 @@ impl LiveBookRecovery {
                         actions.push(LiveBookRecoveryAction::ReconnectShard(failure));
                     } else {
                         record.status = LiveBookRecoveryStatus::AwaitingRest;
-                        actions.push(LiveBookRecoveryAction::RestFallback(failure));
+                        record.started_at = now;
+                        if !record.rest_fallback_started {
+                            record.rest_fallback_started = true;
+                            actions.push(LiveBookRecoveryAction::RestFallback(failure));
+                        }
                     }
                 }
                 LiveBookRecoveryStatus::AwaitingCommit { .. }
@@ -1380,6 +1476,8 @@ fn action_key_for(key: &LiveBookRecoveryKey) -> (Ustr, u64) {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
     use crate::common::enums::PolymarketOrderSide;
     use crate::websocket::messages::{PolymarketBookLevel, PolymarketQuote, PolymarketQuotes};
@@ -1640,6 +1738,183 @@ mod tests {
             recovery.buffer_delta(delta("asset-a", 11, 3)),
             BufferDeltaResult::Rejected(LiveBookRecoveryAction::ReconnectShard(_))
         ));
+    }
+
+    #[rstest]
+    fn repeated_snapshot_rejection_escalates_to_rest_without_another_reconnect() {
+        let recovery = LiveBookRecovery::new(config());
+        let first_key =
+            recovery.begin(vec!["asset-a".to_string()], 3, 7, 10, Duration::ZERO)[0].clone();
+        let AcceptSnapshotResult::Commit(first_batch) =
+            recovery.accept_snapshot(snapshot("asset-a", 11, 3), Duration::from_secs(1))
+        else {
+            panic!("first snapshot must enter commit");
+        };
+        assert!(matches!(
+            recovery.reject_commit(
+                &first_key,
+                first_batch.snapshot.ingress_ordinal,
+                LiveBookRecoverySource::WebSocket,
+                Duration::from_secs(1),
+                "snapshot regressed behind adapter watermark",
+            ),
+            Some(LiveBookRecoveryAction::ReconnectShard(_))
+        ));
+        let _ = recovery.poll_timeouts(Duration::from_secs(1));
+
+        let resumed = recovery.resume_after_reconnect(7, 4, 20, Duration::from_secs(3));
+        assert_eq!(resumed.len(), 1);
+        let second_key = resumed[0].clone();
+        let AcceptSnapshotResult::Commit(second_batch) =
+            recovery.accept_snapshot(snapshot("asset-a", 21, 4), Duration::from_secs(3))
+        else {
+            panic!("second snapshot must enter commit");
+        };
+        assert!(matches!(
+            recovery.reject_commit(
+                &second_key,
+                second_batch.snapshot.ingress_ordinal,
+                LiveBookRecoverySource::WebSocket,
+                Duration::from_secs(3),
+                "replacement snapshot still regressed",
+            ),
+            Some(LiveBookRecoveryAction::RestFallback(_))
+        ));
+        assert_eq!(
+            recovery.status("asset-a"),
+            Some(LiveBookRecoveryStatus::AwaitingRest)
+        );
+        assert!(matches!(
+            recovery.poll_timeouts(Duration::from_secs(3)).as_slice(),
+            [LiveBookRecoveryAction::RestFallback(_)]
+        ));
+
+        let MarketWsMessage::Book(rest_snapshot) = snapshot("asset-a", 22, 4).message else {
+            panic!("snapshot helper must return a book");
+        };
+        let rest_batch = recovery
+            .accept_rest_snapshot(&second_key, rest_snapshot, 22, Duration::from_secs(4))
+            .expect("REST polling remains active after WebSocket escalation");
+        assert!(
+            recovery
+                .reject_commit(
+                    &second_key,
+                    rest_batch.snapshot.ingress_ordinal,
+                    LiveBookRecoverySource::Rest,
+                    Duration::from_secs(4),
+                    "REST snapshot also regressed",
+                )
+                .is_none(),
+            "a REST rejection must not reconnect the shard"
+        );
+        assert_eq!(
+            recovery.status("asset-a"),
+            Some(LiveBookRecoveryStatus::AwaitingRest)
+        );
+
+        let AcceptSnapshotResult::Commit(takeover_batch) =
+            recovery.accept_snapshot(snapshot("asset-a", 23, 4), Duration::from_secs(5))
+        else {
+            panic!("WebSocket takeover remains eligible while REST polling continues");
+        };
+        assert!(
+            recovery
+                .reject_commit(
+                    &second_key,
+                    takeover_batch.snapshot.ingress_ordinal,
+                    LiveBookRecoverySource::WebSocket,
+                    Duration::from_secs(5),
+                    "WebSocket takeover still regressed",
+                )
+                .is_none(),
+            "one recovery epoch must not launch a second REST poller"
+        );
+        assert!(
+            recovery.poll_timeouts(Duration::from_secs(5)).is_empty(),
+            "a repeated WebSocket rejection must not enqueue another fallback action"
+        );
+        assert_eq!(
+            recovery.status("asset-a"),
+            Some(LiveBookRecoveryStatus::AwaitingRest)
+        );
+    }
+
+    #[rstest]
+    fn timestamp_regression_episode_is_single_shot_until_progress_or_owner_reset() {
+        let recovery = LiveBookRecovery::new(config());
+        let first = recovery.begin_regression_episode(
+            vec!["asset-a".to_string()],
+            3,
+            7,
+            10,
+            Duration::ZERO,
+        );
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].recovery_epoch, 1);
+        assert!(
+            recovery
+                .begin_regression_episode(
+                    vec!["asset-a".to_string()],
+                    3,
+                    7,
+                    11,
+                    Duration::from_secs(1),
+                )
+                .is_empty(),
+            "repeated stale ingress must join the active episode"
+        );
+
+        let AcceptSnapshotResult::Commit(batch) =
+            recovery.accept_snapshot(snapshot("asset-a", 12, 3), Duration::from_secs(2))
+        else {
+            panic!("episode recovery must accept its replacement snapshot");
+        };
+        batch.commit_ticket.try_claim().unwrap();
+        batch.commit_ticket.complete_applied().unwrap();
+        assert!(matches!(
+            recovery.acknowledge(
+                &first[0],
+                batch.snapshot.ingress_ordinal,
+                LiveBookRecoverySource::WebSocket,
+                Duration::from_secs(2),
+            ),
+            Some(LiveBookRecoveryAck::Released(_))
+        ));
+        assert!(recovery.status("asset-a").is_none());
+        assert!(
+            recovery
+                .begin_regression_episode(
+                    vec!["asset-a".to_string()],
+                    3,
+                    7,
+                    13,
+                    Duration::from_secs(3),
+                )
+                .is_empty(),
+            "ACK completion must not let sustained stale ingress create another generation"
+        );
+
+        recovery.note_live_progress("asset-a");
+        let second = recovery.begin_regression_episode(
+            vec!["asset-a".to_string()],
+            3,
+            7,
+            14,
+            Duration::from_secs(4),
+        );
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].recovery_epoch, 2);
+
+        let _ = recovery.cancel_current("asset-a", "final live-book owner released");
+        let third = recovery.begin_regression_episode(
+            vec!["asset-a".to_string()],
+            4,
+            7,
+            1,
+            Duration::from_secs(5),
+        );
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].recovery_epoch, 3);
     }
 
     #[test]
