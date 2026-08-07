@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use nautilus_common::messages::data::{BookRecoveryCommitState, BookRecoveryCommitTicket};
 use ustr::Ustr;
 
@@ -230,6 +230,7 @@ struct RecoveryRecord {
 struct RecoveryState {
     next_epoch: IndexMap<Ustr, u64>,
     records: IndexMap<Ustr, RecoveryRecord>,
+    pending_owner_rearms: IndexSet<Ustr>,
     pending_actions: Vec<LiveBookRecoveryAction>,
 }
 
@@ -295,18 +296,42 @@ impl LiveBookRecovery {
         asset_ids.sort_unstable();
         asset_ids.dedup();
         let mut started = Vec::new();
+        let mut superseded = Vec::new();
 
         for asset_id in asset_ids {
             let asset_id = Ustr::from(asset_id.as_str());
-            let replace_terminal = state.records.get(&asset_id).is_some_and(|record| {
-                matches!(
+            let replacement = state.records.get(&asset_id).map(|record| {
+                let terminal = matches!(
                     record.status,
                     LiveBookRecoveryStatus::Cancelled { .. }
                         | LiveBookRecoveryStatus::Quarantined { .. }
-                )
+                );
+                let deferred_cancel = matches!(
+                    record.deferred_action,
+                    Some(DeferredRecoveryAction::Cancel { .. })
+                );
+                (terminal, deferred_cancel)
             });
-            if replace_terminal {
-                state.records.shift_remove(&asset_id);
+            if replacement.is_some_and(|(terminal, deferred_cancel)| terminal || deferred_cancel) {
+                let Some(old) = state.records.shift_remove(&asset_id) else {
+                    continue;
+                };
+                if replacement.is_some_and(|(_, deferred_cancel)| deferred_cancel) {
+                    if let Some(ticket) = &old.commit_ticket {
+                        let _ = ticket.try_cancel();
+                    }
+                    state
+                        .pending_actions
+                        .retain(|action| action_key(action) != action_key_for(&old.key));
+                    let reason = match old.deferred_action {
+                        Some(DeferredRecoveryAction::Cancel { reason }) => reason,
+                        _ => unreachable!("checked deferred cancellation"),
+                    };
+                    superseded.push(LiveBookRecoveryFailure {
+                        key: old.key,
+                        reason,
+                    });
+                }
             } else if state.records.contains_key(&asset_id) {
                 continue;
             }
@@ -341,6 +366,12 @@ impl LiveBookRecovery {
                 },
             );
             started.push(key);
+        }
+        drop(state);
+        for failure in superseded {
+            let _ = self
+                .terminal_tx
+                .send(LiveBookRecoveryTerminal::Failed(failure));
         }
         started
     }
@@ -1153,6 +1184,28 @@ impl LiveBookRecovery {
             .map(|record| record.status.clone())
     }
 
+    /// Returns whether a final-owner release still requires a new recovery generation.
+    #[must_use]
+    pub fn needs_owner_rearm(&self, asset_id: &str) -> bool {
+        self.lock_state()
+            .pending_owner_rearms
+            .contains(&Ustr::from(asset_id))
+    }
+
+    /// Claims a pending final-owner rearm before its wire recovery is queued.
+    pub fn take_owner_rearm(&self, asset_id: &str) -> bool {
+        self.lock_state()
+            .pending_owner_rearms
+            .shift_remove(&Ustr::from(asset_id))
+    }
+
+    /// Remembers a real final live-book owner release until rearm is accepted.
+    pub fn remember_owner_release(&self, asset_id: &str) {
+        self.lock_state()
+            .pending_owner_rearms
+            .insert(Ustr::from(asset_id));
+    }
+
     /// Returns the exact active recovery key and status under one state lock.
     #[must_use]
     pub fn current_state(
@@ -1319,6 +1372,10 @@ fn action_key(action: &LiveBookRecoveryAction) -> (Ustr, u64) {
         | LiveBookRecoveryAction::Cancelled(failure) => failure,
     };
     (failure.key.asset_id, failure.key.recovery_epoch)
+}
+
+fn action_key_for(key: &LiveBookRecoveryKey) -> (Ustr, u64) {
+    (key.asset_id, key.recovery_epoch)
 }
 
 #[cfg(test)]
@@ -1962,6 +2019,80 @@ mod tests {
             terminal.try_recv(),
             Ok(LiveBookRecoveryTerminal::Failed(_))
         ));
+    }
+
+    #[test]
+    fn owner_readd_supersedes_deferred_cancel_with_new_epoch() {
+        let recovery = LiveBookRecovery::new(config());
+        let mut terminal_rx = recovery.subscribe_terminal();
+        let old_key =
+            recovery.begin(vec!["asset-a".to_string()], 3, 7, 10, Duration::ZERO)[0].clone();
+        let AcceptSnapshotResult::Commit(old_batch) =
+            recovery.accept_snapshot(snapshot("asset-a", 11, 3), Duration::from_secs(1))
+        else {
+            panic!("expected old recovery commit batch");
+        };
+        old_batch
+            .commit_ticket
+            .try_claim()
+            .expect("old commit is claimed before final owner release");
+        recovery
+            .cancel_current("asset-a", "final owner released")
+            .expect("final owner cancellation is deferred");
+
+        let new_keys = recovery.begin(
+            vec!["asset-a".to_string()],
+            3,
+            7,
+            11,
+            Duration::from_secs(2),
+        );
+
+        assert_eq!(new_keys.len(), 1);
+        let new_key = &new_keys[0];
+        assert!(new_key.recovery_epoch > old_key.recovery_epoch);
+        assert!(matches!(
+            terminal_rx.try_recv(),
+            Ok(LiveBookRecoveryTerminal::Failed(failure)) if failure.key == old_key
+        ));
+
+        old_batch
+            .commit_ticket
+            .complete_applied()
+            .expect("already claimed old commit can finish locally");
+        assert!(
+            recovery
+                .acknowledge(
+                    &old_key,
+                    11,
+                    LiveBookRecoverySource::WebSocket,
+                    Duration::from_secs(2),
+                )
+                .is_none(),
+            "the superseded ACK key must not install into the new epoch",
+        );
+
+        assert!(matches!(
+            recovery.buffer_delta(delta("asset-a", 12, 3)),
+            BufferDeltaResult::Buffered
+        ));
+        let AcceptSnapshotResult::Commit(new_batch) =
+            recovery.accept_snapshot(snapshot("asset-a", 13, 3), Duration::from_secs(3))
+        else {
+            panic!("expected new recovery commit batch");
+        };
+        new_batch.commit_ticket.try_claim().unwrap();
+        new_batch.commit_ticket.complete_applied().unwrap();
+        assert!(matches!(
+            recovery.acknowledge(
+                new_key,
+                13,
+                LiveBookRecoverySource::WebSocket,
+                Duration::from_secs(3),
+            ),
+            Some(LiveBookRecoveryAck::Released(_))
+        ));
+        assert!(recovery.status("asset-a").is_none());
     }
 
     #[test]

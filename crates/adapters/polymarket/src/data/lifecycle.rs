@@ -15,7 +15,7 @@
 
 use std::time::Duration;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use dashmap::DashMap;
 use nautilus_common::{
     live::get_runtime,
@@ -28,7 +28,9 @@ use super::{
     PolymarketDataClient,
     dispatch::{WsMessageContext, handle_ws_message_with_recovery},
     live_book_recovery_config,
-    runtime::{retire_expired_local_instruments, seed_token_meta_from_live_instruments},
+    runtime::{
+        live_book_lock, retire_expired_local_instruments, seed_token_meta_from_live_instruments,
+    },
 };
 use crate::{
     data_types::register_polymarket_custom_data,
@@ -204,6 +206,7 @@ impl PolymarketDataClient {
             filters: self.provider.filters(),
             order_books: self.order_books.clone(),
             last_quotes: self.last_quotes.clone(),
+            live_book_locks: self.live_book_locks.clone(),
             active_quote_subs: self.active_quote_subs.clone(),
             active_delta_subs: self.active_delta_subs.clone(),
             active_trade_subs: self.active_trade_subs.clone(),
@@ -607,6 +610,8 @@ impl PolymarketDataClient {
         let token_meta = self.token_meta.clone();
         let order_books = self.order_books.clone();
         let last_quotes = self.last_quotes.clone();
+        let live_book_locks = self.live_book_locks.clone();
+        let book_recovery = self.book_recovery.clone();
         let active_quote_subs = self.active_quote_subs.clone();
         let active_delta_subs = self.active_delta_subs.clone();
         let active_trade_subs = self.active_trade_subs.clone();
@@ -626,6 +631,7 @@ impl PolymarketDataClient {
             filters: self.provider.filters(),
             order_books: self.order_books.clone(),
             last_quotes: self.last_quotes.clone(),
+            live_book_locks: self.live_book_locks.clone(),
             active_quote_subs: self.active_quote_subs.clone(),
             active_delta_subs: self.active_delta_subs.clone(),
             active_trade_subs: self.active_trade_subs.clone(),
@@ -666,6 +672,8 @@ impl PolymarketDataClient {
                             &token_meta,
                             &order_books,
                             &last_quotes,
+                            &live_book_locks,
+                            &book_recovery,
                             &active_quote_subs,
                             &active_delta_subs,
                             &active_trade_subs,
@@ -756,9 +764,53 @@ impl PolymarketDataClient {
         self.ensure_position_event_subscription();
     }
 
+    fn fence_live_book_recovery_acks(&self, clear_local_state: bool) {
+        let mut instrument_ids = AHashSet::new();
+        instrument_ids.extend(self.live_book_locks.iter().map(|entry| *entry.key()));
+        instrument_ids.extend(self.order_books.iter().map(|entry| *entry.key()));
+        instrument_ids.extend(self.last_quotes.iter().map(|entry| *entry.key()));
+        instrument_ids.extend(self.active_quote_subs.load().iter().copied());
+        instrument_ids.extend(self.active_delta_subs.load().iter().copied());
+        instrument_ids.extend(
+            self.pending_snapshot_after_tick_change
+                .load()
+                .iter()
+                .copied(),
+        );
+        let mut instrument_ids = instrument_ids.into_iter().collect::<Vec<_>>();
+        instrument_ids.sort_unstable();
+
+        for instrument_id in instrument_ids {
+            let asset_id = self.resolve_token_id(instrument_id).ok();
+            let asset_lock = live_book_lock(&self.live_book_locks, instrument_id);
+            let _guard = asset_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(asset_id) = asset_id {
+                let _ = self
+                    .book_recovery
+                    .cancel_current(&asset_id, "Data-client generation cancelled");
+            }
+            if clear_local_state {
+                self.order_books.remove(&instrument_id);
+                self.last_quotes.remove(&instrument_id);
+                self.active_quote_subs.remove(&instrument_id);
+                self.active_delta_subs.remove(&instrument_id);
+                self.active_trade_subs.remove(&instrument_id);
+                self.pending_snapshot_after_tick_change
+                    .remove(&instrument_id);
+                self.pending_auto_loads
+                    .lock()
+                    .expect("pending_auto_loads mutex poisoned")
+                    .remove(&instrument_id);
+            }
+        }
+    }
+
     pub(super) fn stop_client(&mut self) {
         log::info!("Stopping Polymarket data client: {}", self.client_id);
         self.cancellation_token.cancel();
+        self.fence_live_book_recovery_acks(false);
         self.is_connected
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.clear_position_event_subscription();
@@ -767,6 +819,7 @@ impl PolymarketDataClient {
     pub(super) fn reset_client(&mut self) {
         log::debug!("Resetting Polymarket data client: {}", self.client_id);
         self.cancellation_token.cancel();
+        self.fence_live_book_recovery_acks(true);
         self.is_connected
             .store(false, std::sync::atomic::Ordering::Relaxed);
 
@@ -789,8 +842,9 @@ impl PolymarketDataClient {
 
         self.instruments.store(AHashMap::new());
         self.token_meta.clear();
-        self.order_books.clear();
-        self.last_quotes.clear();
+        self.order_books = std::sync::Arc::new(DashMap::new());
+        self.last_quotes = std::sync::Arc::new(DashMap::new());
+        self.live_book_locks = std::sync::Arc::new(DashMap::new());
 
         self.active_quote_subs = std::sync::Arc::new(AtomicSet::new());
         self.active_delta_subs = std::sync::Arc::new(AtomicSet::new());
@@ -870,6 +924,7 @@ impl PolymarketDataClient {
         log::info!("Disconnecting Polymarket data client");
 
         self.cancellation_token.cancel();
+        self.fence_live_book_recovery_acks(false);
         self.await_tasks_with_timeout(tokio::time::Duration::from_secs(5))
             .await;
 
@@ -1120,23 +1175,18 @@ mod tests {
     fn reset_cancels_old_generation_and_clears_connection_state() {
         let mut client = make_client_for_reset_test();
         let old_token = client.cancellation_token.clone();
-
-        let instrument_id = InstrumentId::from("0xCOND-0xTOKEN.POLYMARKET");
-        client.active_quote_subs.insert(instrument_id);
-        client.active_delta_subs.insert(instrument_id);
-        client.active_trade_subs.insert(instrument_id);
-        client.ws_open_tokens.insert(Ustr::from("0xCOND-0xTOKEN"));
+        let instrument = seed_expired_instrument(&client, "0xTOKEN-RESET", "0xCOND-RESET");
+        let asset_id = instrument.raw_symbol().as_str().to_string();
+        seed_expired_runtime_state(&client, &instrument);
+        let old_recovery = client.book_recovery.clone();
+        let _ = old_recovery.begin(vec![asset_id.clone()], 3, 7, 10, Duration::ZERO);
+        let old_order_books = client.order_books.clone();
+        let old_last_quotes = client.last_quotes.clone();
+        let old_live_book_locks = client.live_book_locks.clone();
+        let old_active_delta_subs = client.active_delta_subs.clone();
         client
             .new_market_inflight_keys
             .insert("btc-updown-5m-1".to_string(), ());
-        client
-            .pending_snapshot_after_tick_change
-            .insert(instrument_id);
-        client
-            .pending_auto_loads
-            .lock()
-            .expect("pending_auto_loads mutex poisoned")
-            .insert(instrument_id);
         client.auto_load_scheduled.store(true, Ordering::Release);
 
         client
@@ -1145,6 +1195,16 @@ mod tests {
 
         assert!(old_token.is_cancelled());
         assert!(!client.cancellation_token.is_cancelled());
+        assert!(matches!(
+            old_recovery.status(&asset_id),
+            Some(LiveBookRecoveryStatus::Cancelled { .. })
+        ));
+        assert!(old_order_books.is_empty());
+        assert!(old_last_quotes.is_empty());
+        assert!(old_active_delta_subs.is_empty());
+        assert!(!Arc::ptr_eq(&old_order_books, &client.order_books));
+        assert!(!Arc::ptr_eq(&old_last_quotes, &client.last_quotes));
+        assert!(!Arc::ptr_eq(&old_live_book_locks, &client.live_book_locks));
 
         assert!(client.active_quote_subs.is_empty());
         assert!(client.active_delta_subs.is_empty());
@@ -1557,6 +1617,8 @@ mod tests {
             &client.token_meta,
             &client.order_books,
             &client.last_quotes,
+            &client.live_book_locks,
+            &client.book_recovery,
             &client.active_quote_subs,
             &client.active_delta_subs,
             &client.active_trade_subs,
@@ -1791,6 +1853,8 @@ mod tests {
                 &client.token_meta,
                 &client.order_books,
                 &client.last_quotes,
+                &client.live_book_locks,
+                &client.book_recovery,
                 &client.active_quote_subs,
                 &client.active_delta_subs,
                 &client.active_trade_subs,

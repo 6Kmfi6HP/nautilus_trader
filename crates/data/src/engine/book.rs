@@ -131,6 +131,26 @@ impl BookUpdater {
             .order_book(&self.instrument_id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("No managed order book for {}", self.instrument_id))?;
+        if first.ts_event < recovered.ts_last {
+            anyhow::bail!(
+                "Recovery batch snapshot timestamp regresses {}: current {}, snapshot {}",
+                self.instrument_id,
+                recovered.ts_last,
+                first.ts_event,
+            );
+        }
+        if let Some(regression) = deltas
+            .deltas
+            .windows(2)
+            .find(|pair| pair[1].ts_event < pair[0].ts_event)
+        {
+            anyhow::bail!(
+                "Recovery batch timestamps are not monotonic for {}: {} followed by {}",
+                self.instrument_id,
+                regression[0].ts_event,
+                regression[1].ts_event,
+            );
+        }
         if expected_ts_last < recovered.ts_last {
             anyhow::bail!(
                 "Recovery batch timestamp regresses {}: current {}, expected {}",
@@ -520,6 +540,79 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("final timestamp mismatch")
+        );
+        assert_seeded_book_unchanged(&cache, instrument_id);
+    }
+
+    #[rstest]
+    fn recovery_rejects_old_snapshot_masked_by_newer_final_delta() {
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+        let (updater, cache) = seeded_updater(instrument_id, 20);
+        let deltas = OrderBookDeltas::new(
+            instrument_id,
+            vec![
+                OrderBookDelta::clear(instrument_id, 2, UnixNanos::from(19), UnixNanos::from(19)),
+                OrderBookDelta::new(
+                    instrument_id,
+                    BookAction::Add,
+                    BookOrder::new(OrderSide::Buy, Price::from("101.00"), Quantity::from(5), 0),
+                    RecordFlag::F_LAST as u8,
+                    3,
+                    UnixNanos::from(21),
+                    UnixNanos::from(21),
+                ),
+            ],
+        );
+
+        let result = updater.apply_recovery_batch(&deltas, 21.into());
+
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("snapshot timestamp regresses")
+        );
+        assert_seeded_book_unchanged(&cache, instrument_id);
+    }
+
+    #[rstest]
+    fn recovery_rejects_internal_timestamp_regression() {
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+        let (updater, cache) = seeded_updater(instrument_id, 20);
+        let deltas = OrderBookDeltas::new(
+            instrument_id,
+            vec![
+                OrderBookDelta::clear(instrument_id, 2, UnixNanos::from(30), UnixNanos::from(30)),
+                OrderBookDelta::new(
+                    instrument_id,
+                    BookAction::Add,
+                    BookOrder::new(OrderSide::Buy, Price::from("101.00"), Quantity::from(5), 0),
+                    0,
+                    3,
+                    UnixNanos::from(29),
+                    UnixNanos::from(29),
+                ),
+                OrderBookDelta::new(
+                    instrument_id,
+                    BookAction::Add,
+                    BookOrder::new(OrderSide::Sell, Price::from("102.00"), Quantity::from(4), 0),
+                    RecordFlag::F_LAST as u8,
+                    4,
+                    UnixNanos::from(31),
+                    UnixNanos::from(31),
+                ),
+            ],
+        );
+
+        let result = updater.apply_recovery_batch(&deltas, 31.into());
+
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("timestamps are not monotonic")
         );
         assert_seeded_book_unchanged(&cache, instrument_id);
     }

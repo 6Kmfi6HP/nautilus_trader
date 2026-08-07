@@ -32,7 +32,83 @@ use super::{
     instruments::TokenMeta,
     subscriptions::{resolve_token_id_from, sync_ws_subscription_async},
 };
-use crate::resolve::ResolveWatchEntry;
+use crate::{resolve::ResolveWatchEntry, websocket::recovery::LiveBookRecovery};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LiveBookOwner {
+    Quote,
+    Delta,
+}
+
+pub(crate) fn live_book_lock(
+    live_book_locks: &Arc<DashMap<InstrumentId, Arc<StdMutex<()>>>>,
+    instrument_id: InstrumentId,
+) -> Arc<StdMutex<()>> {
+    live_book_locks
+        .entry(instrument_id)
+        .or_insert_with(|| Arc::new(StdMutex::new(())))
+        .clone()
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared adapter state is held in Arcs"
+)]
+pub(crate) fn release_live_book_owner(
+    instrument_id: InstrumentId,
+    owner: LiveBookOwner,
+    instruments: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
+    live_book_locks: &Arc<DashMap<InstrumentId, Arc<StdMutex<()>>>>,
+    recovery: &LiveBookRecovery,
+    order_books: &Arc<DashMap<InstrumentId, OrderBook>>,
+    last_quotes: &Arc<DashMap<InstrumentId, QuoteTick>>,
+    active_quote_subs: &Arc<AtomicSet<InstrumentId>>,
+    active_delta_subs: &Arc<AtomicSet<InstrumentId>>,
+    active_trade_subs: &Arc<AtomicSet<InstrumentId>>,
+    pending_snapshot_after_tick_change: &Arc<AtomicSet<InstrumentId>>,
+    pending_auto_loads: &Arc<StdMutex<AHashSet<InstrumentId>>>,
+) -> bool {
+    let asset_lock = live_book_lock(live_book_locks, instrument_id);
+    let _guard = asset_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let was_owner = match owner {
+        LiveBookOwner::Quote => active_quote_subs.contains(&instrument_id),
+        LiveBookOwner::Delta => active_delta_subs.contains(&instrument_id),
+    };
+    if !was_owner {
+        return false;
+    }
+
+    match owner {
+        LiveBookOwner::Quote => active_quote_subs.remove(&instrument_id),
+        LiveBookOwner::Delta => {
+            active_delta_subs.remove(&instrument_id);
+            pending_snapshot_after_tick_change.remove(&instrument_id);
+        }
+    }
+
+    if active_quote_subs.contains(&instrument_id) || active_delta_subs.contains(&instrument_id) {
+        return false;
+    }
+
+    if let Ok(asset_id) = resolve_token_id_from(instruments, instrument_id) {
+        let _ = recovery.cancel_current(&asset_id, "Final live-book owner released");
+    }
+    order_books.remove(&instrument_id);
+    last_quotes.remove(&instrument_id);
+    pending_snapshot_after_tick_change.remove(&instrument_id);
+
+    if !active_trade_subs.contains(&instrument_id) {
+        pending_auto_loads
+            .lock()
+            .expect("pending_auto_loads mutex poisoned")
+            .remove(&instrument_id);
+    }
+
+    true
+}
 
 pub(crate) fn is_instrument_expired(instrument: &InstrumentAny, now_ns: UnixNanos) -> bool {
     crate::filters::is_expired(instrument, now_ns)
@@ -126,6 +202,8 @@ pub(crate) async fn retire_local_instrument_state(
     token_meta: &Arc<DashMap<Ustr, TokenMeta>>,
     order_books: &Arc<DashMap<InstrumentId, OrderBook>>,
     last_quotes: &Arc<DashMap<InstrumentId, QuoteTick>>,
+    live_book_locks: &Arc<DashMap<InstrumentId, Arc<StdMutex<()>>>>,
+    recovery: &LiveBookRecovery,
     active_quote_subs: &Arc<AtomicSet<InstrumentId>>,
     active_delta_subs: &Arc<AtomicSet<InstrumentId>>,
     active_trade_subs: &Arc<AtomicSet<InstrumentId>>,
@@ -137,10 +215,32 @@ pub(crate) async fn retire_local_instrument_state(
     ws: &crate::websocket::pool::PolymarketMarketPoolHandle,
 ) {
     let token_id = resolve_token_id_from(instruments, instrument_id).ok();
+    let keep_local_metadata = is_watchlisted_instrument(resolve_poll_watchlist, instrument_id);
 
+    let asset_lock = live_book_lock(live_book_locks, instrument_id);
+    let guard = asset_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(token_id) = token_id.as_ref() {
+        let _ = recovery.cancel_current(token_id, "Instrument retired");
+    }
     active_quote_subs.remove(&instrument_id);
     active_delta_subs.remove(&instrument_id);
     active_trade_subs.remove(&instrument_id);
+    pending_snapshot_after_tick_change.remove(&instrument_id);
+    pending_auto_loads
+        .lock()
+        .expect("pending_auto_loads mutex poisoned")
+        .remove(&instrument_id);
+    order_books.remove(&instrument_id);
+    last_quotes.remove(&instrument_id);
+    if let Some(token_id) = token_id.as_ref() {
+        token_meta.remove(&Ustr::from(token_id.as_str()));
+    }
+    if !keep_local_metadata {
+        instruments.remove(&instrument_id);
+    }
+    drop(guard);
 
     if let Some(token_id) = token_id.as_ref() {
         sync_ws_subscription_async(
@@ -155,26 +255,6 @@ pub(crate) async fn retire_local_instrument_state(
         )
         .await;
     }
-
-    pending_snapshot_after_tick_change.remove(&instrument_id);
-    {
-        let mut pending = pending_auto_loads
-            .lock()
-            .expect("pending_auto_loads mutex poisoned");
-        pending.remove(&instrument_id);
-    }
-
-    order_books.remove(&instrument_id);
-    last_quotes.remove(&instrument_id);
-
-    if let Some(token_id) = token_id {
-        token_meta.remove(&Ustr::from(token_id.as_str()));
-    }
-
-    let keep_local_metadata = is_watchlisted_instrument(resolve_poll_watchlist, instrument_id);
-    if !keep_local_metadata {
-        instruments.remove(&instrument_id);
-    }
 }
 
 #[allow(
@@ -187,6 +267,8 @@ pub(crate) async fn retire_expired_local_instruments(
     token_meta: &Arc<DashMap<Ustr, TokenMeta>>,
     order_books: &Arc<DashMap<InstrumentId, OrderBook>>,
     last_quotes: &Arc<DashMap<InstrumentId, QuoteTick>>,
+    live_book_locks: &Arc<DashMap<InstrumentId, Arc<StdMutex<()>>>>,
+    recovery: &LiveBookRecovery,
     active_quote_subs: &Arc<AtomicSet<InstrumentId>>,
     active_delta_subs: &Arc<AtomicSet<InstrumentId>>,
     active_trade_subs: &Arc<AtomicSet<InstrumentId>>,
@@ -240,6 +322,8 @@ pub(crate) async fn retire_expired_local_instruments(
             token_meta,
             order_books,
             last_quotes,
+            live_book_locks,
+            recovery,
             active_quote_subs,
             active_delta_subs,
             active_trade_subs,
@@ -359,12 +443,48 @@ mod tests {
     }
 
     #[rstest]
+    fn unmatched_live_book_release_is_not_a_final_owner_transition() {
+        let instruments = Arc::new(AtomicMap::new());
+        let live_book_locks = Arc::new(DashMap::new());
+        let recovery = LiveBookRecovery::default();
+        let order_books = Arc::new(DashMap::new());
+        let last_quotes = Arc::new(DashMap::new());
+        let active_quote_subs = Arc::new(AtomicSet::new());
+        let active_delta_subs = Arc::new(AtomicSet::new());
+        let active_trade_subs = Arc::new(AtomicSet::new());
+        let pending_snapshot_after_tick_change = Arc::new(AtomicSet::new());
+        let pending_auto_loads = Arc::new(StdMutex::new(AHashSet::new()));
+        let instrument_id = InstrumentId::from("0xCOND-0xTOKEN.POLYMARKET");
+
+        let final_owner_released = release_live_book_owner(
+            instrument_id,
+            LiveBookOwner::Delta,
+            &instruments,
+            &live_book_locks,
+            &recovery,
+            &order_books,
+            &last_quotes,
+            &active_quote_subs,
+            &active_delta_subs,
+            &active_trade_subs,
+            &pending_snapshot_after_tick_change,
+            &pending_auto_loads,
+        );
+
+        assert!(!final_owner_released);
+        assert!(!recovery.needs_owner_rearm("0xCOND-0xTOKEN"));
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn retire_expired_local_instruments_retires_watchlisted_runtime_state_once() {
         let instruments = Arc::new(AtomicMap::new());
         let token_meta = Arc::new(DashMap::new());
         let order_books = Arc::new(DashMap::new());
         let last_quotes = Arc::new(DashMap::new());
+        let live_book_locks = Arc::new(DashMap::new());
+        let recovery = LiveBookRecovery::default();
+        let mut recovery_terminal = recovery.subscribe_terminal();
         let active_quote_subs = Arc::new(AtomicSet::new());
         let active_delta_subs = Arc::new(AtomicSet::new());
         let active_trade_subs = Arc::new(AtomicSet::new());
@@ -379,6 +499,14 @@ mod tests {
         let inst = seed_expired_instrument("0xTOKEN_WATCHED", "0xCOND-WATCHED");
         let instrument_id = inst.id();
         let token_id = Ustr::from(inst.raw_symbol().as_str());
+        let recovery_key = recovery.begin(
+            vec![token_id.to_string()],
+            3,
+            7,
+            10,
+            std::time::Duration::ZERO,
+        )[0]
+        .clone();
         seed_cached_instrument(&instruments, &token_meta, &inst);
         upsert_resolve_watch_entry_from_instrument(
             &resolve_poll_watchlist,
@@ -404,6 +532,8 @@ mod tests {
             &token_meta,
             &order_books,
             &last_quotes,
+            &live_book_locks,
+            &recovery,
             &active_quote_subs,
             &active_delta_subs,
             &active_trade_subs,
@@ -428,6 +558,15 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert!(instruments.load().contains_key(&instrument_id));
         assert!(!token_meta.contains_key(&token_id));
+        assert!(matches!(
+            recovery.status(token_id.as_str()),
+            Some(crate::websocket::recovery::LiveBookRecoveryStatus::Cancelled { .. })
+        ));
+        assert!(matches!(
+            recovery_terminal.try_recv(),
+            Ok(crate::websocket::recovery::LiveBookRecoveryTerminal::Failed(failure))
+                if failure.key == recovery_key
+        ));
 
         retire_expired_local_instruments(
             now_ns,
@@ -435,6 +574,8 @@ mod tests {
             &token_meta,
             &order_books,
             &last_quotes,
+            &live_book_locks,
+            &recovery,
             &active_quote_subs,
             &active_delta_subs,
             &active_trade_subs,
@@ -466,5 +607,9 @@ mod tests {
                 .is_empty()
         );
         assert!(!ws_open_tokens.contains(&token_id));
+        assert!(matches!(
+            recovery.status(token_id.as_str()),
+            Some(crate::websocket::recovery::LiveBookRecoveryStatus::Cancelled { .. })
+        ));
     }
 }
