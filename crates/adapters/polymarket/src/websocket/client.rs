@@ -25,8 +25,8 @@ use nautilus_network::{
     Message,
     mode::ConnectionMode,
     websocket::{
-        AuthTracker, MessageHandler, SubscriptionState, TransportBackend, WebSocketClient,
-        WebSocketConfig, proxy::ProxyUrl,
+        AuthTracker, MessageActivityFilter, MessageHandler, SubscriptionState, TransportBackend,
+        WebSocketClient, WebSocketConfig, proxy::ProxyUrl,
     },
 };
 
@@ -40,7 +40,9 @@ use crate::common::{
     urls::{clob_ws_market_url, clob_ws_user_url},
 };
 
-const POLYMARKET_HEARTBEAT_SECS: u64 = 30;
+const POLYMARKET_HEARTBEAT_SECS: u64 = 10;
+const POLYMARKET_HEARTBEAT_MESSAGE: &str = "PING";
+const POLYMARKET_HEARTBEAT_RESPONSE: &str = "PONG";
 static NEXT_SHARD_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Polymarket WebSocket channel: market data or authenticated user data.
@@ -60,6 +62,13 @@ fn idle_timeout_ms_for(channel: WsChannel) -> u64 {
     }
 }
 
+fn polymarket_message_is_application_activity(message: &Message) -> bool {
+    !matches!(
+        message.as_text(),
+        Some(POLYMARKET_HEARTBEAT_RESPONSE | "NO NEW ASSETS")
+    )
+}
+
 fn ordered_message_handler(
     channel: WsChannel,
     ingress_ordinal: Arc<AtomicU64>,
@@ -69,6 +78,9 @@ fn ordered_message_handler(
 ) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let handler: MessageHandler = Arc::new(move |message: Message| {
+        if message.as_text() == Some(POLYMARKET_HEARTBEAT_RESPONSE) {
+            return;
+        }
         let legacy = match tokio_tungstenite::tungstenite::Message::try_from(message) {
             Ok(legacy) => legacy,
             Err(e) => {
@@ -165,6 +177,8 @@ impl WsSubscriptionHandle {
     pub(crate) async fn recovery_snapshot(
         &self,
         snapshot: PolymarketBookSnapshot,
+        key: super::recovery::LiveBookRecoveryKey,
+        snapshot_ordinal: u64,
     ) -> anyhow::Result<()> {
         let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
         self.cmd_tx
@@ -172,6 +186,8 @@ impl WsSubscriptionHandle {
             .await
             .send(HandlerCommand::RecoverySnapshot {
                 snapshot,
+                key,
+                snapshot_ordinal,
                 completion: completion_tx,
             })
             .map_err(|e| anyhow::anyhow!("Failed to send RecoverySnapshot: {e}"))?;
@@ -360,8 +376,18 @@ impl PolymarketWebSocketClient {
             ordered_message_handler(self.channel, Arc::clone(&self.ingress_ordinal));
         let cfg = self.websocket_config();
 
-        let client =
-            WebSocketClient::connect(cfg, Some(message_handler), None, None, vec![], None).await?;
+        let activity_filter: MessageActivityFilter =
+            Arc::new(polymarket_message_is_application_activity);
+        let client = WebSocketClient::connect_with_activity_filter(
+            cfg,
+            Some(message_handler),
+            None,
+            None,
+            vec![],
+            None,
+            activity_filter,
+        )
+        .await?;
 
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
         let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<PolymarketWsMessage>();
@@ -486,7 +512,7 @@ impl PolymarketWebSocketClient {
             url: self.url.clone(),
             headers: vec![],
             heartbeat: Some(POLYMARKET_HEARTBEAT_SECS),
-            heartbeat_msg: None,
+            heartbeat_msg: Some(POLYMARKET_HEARTBEAT_MESSAGE.to_string()),
             reconnect_timeout_ms: Some(15_000),
             reconnect_delay_initial_ms: Some(250),
             reconnect_delay_max_ms: Some(5_000),
@@ -730,6 +756,7 @@ mod tests {
 
     use super::{
         PolymarketWebSocketClient, WsChannel, idle_timeout_ms_for, ordered_message_handler,
+        polymarket_message_is_application_activity,
     };
     use crate::websocket::{
         handler::TransportIngress,
@@ -769,6 +796,60 @@ mod tests {
     #[case::user(WsChannel::User, 300_000)]
     fn test_idle_timeout_ms_for_channel(#[case] channel: WsChannel, #[case] expected: u64) {
         assert_eq!(idle_timeout_ms_for(channel), expected);
+    }
+
+    #[rstest]
+    #[case::market(WsChannel::Market)]
+    #[case::user(WsChannel::User)]
+    fn websocket_config_uses_polymarket_text_heartbeat(#[case] channel: WsChannel) {
+        let client = match channel {
+            WsChannel::Market => PolymarketWebSocketClient::new_market(
+                Some("ws://market.example/ws".to_string()),
+                false,
+                TransportBackend::Tungstenite,
+            ),
+            WsChannel::User => PolymarketWebSocketClient::new_user(
+                Some("ws://user.example/ws".to_string()),
+                crate::common::credential::Credential::new(
+                    "fixture-key",
+                    "Zml4dHVyZQ==",
+                    "fixture-passphrase".to_string(),
+                )
+                .unwrap(),
+                TransportBackend::Tungstenite,
+            ),
+        };
+
+        let config = client.websocket_config();
+        assert_eq!(config.heartbeat, Some(10));
+        assert_eq!(config.heartbeat_msg.as_deref(), Some("PING"));
+    }
+
+    #[rstest]
+    #[case::market(WsChannel::Market)]
+    #[case::user(WsChannel::User)]
+    fn text_pong_is_consumed_before_feed_handler(#[case] channel: WsChannel) {
+        let ingress_ordinal = Arc::new(AtomicU64::new(0));
+        let (handler, mut rx) = ordered_message_handler(channel, Arc::clone(&ingress_ordinal));
+
+        handler(Message::text("PONG"));
+
+        assert!(rx.try_recv().is_err());
+        assert_eq!(ingress_ordinal.load(Ordering::Acquire), 0);
+    }
+
+    #[rstest]
+    #[case::pong("PONG", false)]
+    #[case::new_market_ack("NO NEW ASSETS", false)]
+    #[case::market_data(r#"{"event_type":"book"}"#, true)]
+    fn market_protocol_text_has_explicit_activity_semantics(
+        #[case] text: &str,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            polymarket_message_is_application_activity(&Message::text(text)),
+            expected
+        );
     }
 
     #[tokio::test]
@@ -889,7 +970,10 @@ mod tests {
         let assert_common = |config: &WebSocketConfig| {
             assert_eq!(config.headers, Vec::<(String, String)>::new());
             assert_eq!(config.heartbeat, Some(super::POLYMARKET_HEARTBEAT_SECS));
-            assert_eq!(config.heartbeat_msg, None);
+            assert_eq!(
+                config.heartbeat_msg.as_deref(),
+                Some(super::POLYMARKET_HEARTBEAT_MESSAGE)
+            );
             assert_eq!(config.reconnect_timeout_ms, Some(15_000));
             assert_eq!(config.reconnect_delay_initial_ms, Some(250));
             assert_eq!(config.reconnect_delay_max_ms, Some(5_000));

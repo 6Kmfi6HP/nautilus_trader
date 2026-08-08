@@ -331,81 +331,81 @@ impl PolymarketDataClient {
 
                         let mut reconnects = reconnects.into_iter().collect::<Vec<_>>();
                         reconnects.sort_by_key(|(shard_id, _)| *shard_id);
-                        for (shard_id, mut failures) in reconnects {
-                            failures.sort_by_key(|failure| failure.key.asset_id);
+                        for (shard_id, _) in reconnects {
+                            if !recovery.try_claim_shard_reconnect(shard_id) {
+                                continue;
+                            }
                             let ws = ws.clone();
                             let cancellation = cancellation.clone();
                             let reconnect_backoffs = reconnect_backoffs.clone();
                             let recovery = recovery.clone();
                             let mut terminal_rx = recovery.subscribe_terminal();
                             nautilus_common::live::dst::task::spawn(async move {
-                                let first_deadline = failures
-                                    .iter()
-                                    .filter_map(|failure| match recovery
-                                        .status(failure.key.asset_id.as_str())
-                                    {
-                                        Some(LiveBookRecoveryStatus::Backoff { retry_at }) => {
-                                            Some(retry_at)
-                                        }
-                                        _ => None,
-                                    })
-                                    .max()
-                                    .unwrap_or_else(|| ws.recovery_now());
-                                let mut retry = ReconnectRetryState::new(
-                                    reconnect_backoffs,
-                                    first_deadline,
-                                );
-
                                 loop {
-                                    let has_active_failure = failures.iter().any(|failure| {
-                                        matches!(
-                                            current_epoch_status(
-                                                &recovery,
-                                                failure.key.asset_id.as_str(),
-                                                failure.key.recovery_epoch,
-                                            ),
-                                            Some(LiveBookRecoveryStatus::Backoff { .. })
-                                        )
-                                    });
-                                    if !has_active_failure {
-                                        return;
-                                    }
-                                    let delay = retry.deadline.saturating_sub(ws.recovery_now());
-                                    match wait_for_recovery_retry(
-                                        &cancellation,
-                                        &mut terminal_rx,
-                                        delay,
-                                    )
-                                    .await
-                                    {
-                                        RecoveryRetryWake::Stop => return,
-                                        RecoveryRetryWake::StateChanged => continue,
-                                        RecoveryRetryWake::Deadline => {}
+                                    'reconnect_attempt: {
+                                        let Some(first_deadline) =
+                                            recovery.shard_reconnect_deadline(shard_id)
+                                        else {
+                                            break 'reconnect_attempt;
+                                        };
+                                        let mut retry = ReconnectRetryState::new(
+                                            reconnect_backoffs.clone(),
+                                            first_deadline,
+                                        );
+
+                                        loop {
+                                            let Some(shard_deadline) =
+                                                recovery.shard_reconnect_deadline(shard_id)
+                                            else {
+                                                break 'reconnect_attempt;
+                                            };
+                                            retry.deadline = retry.deadline.max(shard_deadline);
+                                            let delay =
+                                                retry.deadline.saturating_sub(ws.recovery_now());
+                                            match wait_for_recovery_retry(
+                                                &cancellation,
+                                                &mut terminal_rx,
+                                                delay,
+                                            )
+                                            .await
+                                            {
+                                                RecoveryRetryWake::Stop => {
+                                                    break 'reconnect_attempt;
+                                                }
+                                                RecoveryRetryWake::StateChanged => continue,
+                                                RecoveryRetryWake::Deadline => {}
+                                            }
+                                            if cancellation.is_cancelled() {
+                                                break 'reconnect_attempt;
+                                            }
+                                            let now = ws.recovery_now();
+                                            let Some(shard_deadline) =
+                                                recovery.shard_reconnect_deadline(shard_id)
+                                            else {
+                                                break 'reconnect_attempt;
+                                            };
+                                            if shard_deadline > now {
+                                                retry.deadline = shard_deadline;
+                                                continue;
+                                            }
+                                            match ws.reconnect_shard(shard_id).await {
+                                                Ok(()) => break 'reconnect_attempt,
+                                                Err(e) => {
+                                                    retry.advance_after_failure(ws.recovery_now());
+                                                    log::warn!(
+                                                        "book_recovery_reconnect_failed shard_id={shard_id} attempt={}: {e}",
+                                                        retry.attempt_number(),
+                                                    );
+                                                }
+                                            }
+                                        }
                                     }
                                     if cancellation.is_cancelled() {
+                                        recovery.release_shard_reconnect(shard_id);
                                         return;
                                     }
-                                    if !failures.iter().any(|failure| {
-                                        matches!(
-                                            current_epoch_status(
-                                                &recovery,
-                                                failure.key.asset_id.as_str(),
-                                                failure.key.recovery_epoch,
-                                            ),
-                                            Some(LiveBookRecoveryStatus::Backoff { .. })
-                                        )
-                                    }) {
+                                    if !recovery.release_shard_reconnect_if_idle(shard_id) {
                                         return;
-                                    }
-                                    match ws.reconnect_shard(shard_id).await {
-                                        Ok(()) => return,
-                                        Err(e) => {
-                                            retry.advance_after_failure(ws.recovery_now());
-                                            log::warn!(
-                                                "book_recovery_reconnect_failed shard_id={shard_id} attempt={}: {e}",
-                                                retry.attempt_number(),
-                                            );
-                                        }
                                     }
                                 }
                             });
@@ -503,32 +503,72 @@ impl PolymarketDataClient {
                                         continue;
                                     }
 
-                                    let refs = asset_ids.iter().map(String::as_str).collect::<Vec<_>>();
+                                    let requests = match ws
+                                        .prepare_recovery_snapshot_requests(shard_id, &asset_ids)
+                                        .await
+                                    {
+                                        Ok(requests) => requests,
+                                        Err(e) => {
+                                            log::warn!(
+                                                "book_recovery_rest_cut_failed shard_id={shard_id}: {e}"
+                                            );
+                                            let completed_at = ws.recovery_now();
+                                            for asset_id in &asset_ids {
+                                                if let Some(poll) = polls
+                                                    .get_mut(&ustr::Ustr::from(asset_id.as_str()))
+                                                {
+                                                    poll.mark_error(completed_at, rest_error_max);
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                    };
+                                    let mut requests = requests
+                                        .into_iter()
+                                        .map(|request| (request.key.asset_id, request))
+                                        .collect::<AHashMap<_, _>>();
+                                    let mut requested_asset_ids = requests
+                                        .keys()
+                                        .map(|asset_id| asset_id.as_str().to_string())
+                                        .collect::<Vec<_>>();
+                                    requested_asset_ids.sort_unstable();
+                                    if requested_asset_ids.is_empty() {
+                                        continue;
+                                    }
+                                    let refs = requested_asset_ids
+                                        .iter()
+                                        .map(String::as_str)
+                                        .collect::<Vec<_>>();
                                     match clob.get_books(&refs).await {
                                         Ok(books) => {
                                             let snapshots = books
                                                 .into_iter()
-                                                .map(|book| PolymarketBookSnapshot {
-                                                    market: ustr::Ustr::from(book.market.as_str()),
-                                                    asset_id: ustr::Ustr::from(book.asset_id.as_str()),
-                                                    bids: book
-                                                        .bids
-                                                        .into_iter()
-                                                        .map(|level| PolymarketBookLevel {
-                                                            price: level.price,
-                                                            size: level.size,
-                                                        })
-                                                        .collect(),
-                                                    asks: book
-                                                        .asks
-                                                        .into_iter()
-                                                        .map(|level| PolymarketBookLevel {
-                                                            price: level.price,
-                                                            size: level.size,
-                                                        })
-                                                        .collect(),
-                                                    timestamp: book.timestamp,
-                                                    hash: Some(book.hash),
+                                                .filter_map(|book| {
+                                                    let asset_id =
+                                                        ustr::Ustr::from(book.asset_id.as_str());
+                                                    let request = requests.remove(&asset_id)?;
+                                                    Some((request, PolymarketBookSnapshot {
+                                                        market: ustr::Ustr::from(book.market.as_str()),
+                                                        asset_id,
+                                                        bids: book
+                                                            .bids
+                                                            .into_iter()
+                                                            .map(|level| PolymarketBookLevel {
+                                                                price: level.price,
+                                                                size: level.size,
+                                                            })
+                                                            .collect(),
+                                                        asks: book
+                                                            .asks
+                                                            .into_iter()
+                                                            .map(|level| PolymarketBookLevel {
+                                                                price: level.price,
+                                                                size: level.size,
+                                                            })
+                                                            .collect(),
+                                                        timestamp: book.timestamp,
+                                                        hash: Some(book.hash),
+                                                    }))
                                                 })
                                                 .collect();
                                             let outcomes = ws.submit_recovery_snapshots(snapshots).await;
@@ -570,7 +610,7 @@ impl PolymarketDataClient {
                                                     }
                                                 }
                                             }
-                                            for asset_id in &asset_ids {
+                                            for asset_id in &requested_asset_ids {
                                                 let asset_id = ustr::Ustr::from(asset_id.as_str());
                                                 if !returned_assets.contains(&asset_id) {
                                                     if let Some(poll) = polls.get_mut(&asset_id) {
@@ -587,7 +627,7 @@ impl PolymarketDataClient {
                                                 "book_recovery_rest_failed shard_id={shard_id}: {e}"
                                             );
                                             let completed_at = ws.recovery_now();
-                                            for asset_id in &asset_ids {
+                                            for asset_id in &requested_asset_ids {
                                                 if let Some(poll) =
                                                     polls.get_mut(&ustr::Ustr::from(asset_id.as_str()))
                                                 {

@@ -83,8 +83,8 @@ use super::{
         GRACEFUL_SHUTDOWN_TIMEOUT_SECS,
     },
     types::{
-        EpochMessageHandler, MessageHandler, MessageReader, MessageWriter, PingHandler,
-        WriterCommand,
+        EpochMessageHandler, MessageActivityFilter, MessageHandler, MessageReader, MessageWriter,
+        PingHandler, WriterCommand,
     },
 };
 #[cfg(feature = "turmoil")]
@@ -193,6 +193,7 @@ pub struct WebSocketClientInner {
     /// The function to handle incoming messages (stored separately from config).
     message_handler: Option<MessageHandler>,
     epoch_handler: Option<EpochMessageHandler>,
+    message_activity_filter: Option<MessageActivityFilter>,
     /// The handler for incoming pings (stored separately from config).
     ping_handler: Option<PingHandler>,
     read_task: Option<tokio::task::JoinHandle<()>>,
@@ -307,6 +308,7 @@ impl WebSocketClientInner {
             reconnect_headers,
             message_handler: None, // Stream mode has no handler
             epoch_handler: None,
+            message_activity_filter: None,
             ping_handler: None,
             writer_tx,
             connection_mode,
@@ -338,7 +340,7 @@ impl WebSocketClientInner {
         message_handler: Option<MessageHandler>,
         ping_handler: Option<PingHandler>,
     ) -> Result<Self, TransportError> {
-        Self::connect_url_with_handlers(config, message_handler, None, ping_handler).await
+        Self::connect_url_with_handlers(config, message_handler, None, ping_handler, None).await
     }
 
     async fn connect_url_with_handlers(
@@ -346,6 +348,7 @@ impl WebSocketClientInner {
         message_handler: Option<MessageHandler>,
         epoch_handler: Option<EpochMessageHandler>,
         ping_handler: Option<PingHandler>,
+        message_activity_filter: Option<MessageActivityFilter>,
     ) -> Result<Self, TransportError> {
         install_cryptographic_provider();
 
@@ -431,6 +434,7 @@ impl WebSocketClientInner {
                 message_handler.as_ref(),
                 epoch_handler.as_ref(),
                 ping_handler.as_ref(),
+                message_activity_filter.as_ref(),
                 config.idle_timeout_ms,
             );
             (Some(read_task), Some(read_fence))
@@ -468,6 +472,7 @@ impl WebSocketClientInner {
             reconnect_headers,
             message_handler,
             epoch_handler,
+            message_activity_filter,
             ping_handler,
             read_task,
             read_fence,
@@ -1124,6 +1129,7 @@ impl WebSocketClientInner {
                 self.message_handler.as_ref(),
                 self.epoch_handler.as_ref(),
                 self.ping_handler.as_ref(),
+                self.message_activity_filter.as_ref(),
                 self.config.idle_timeout_ms,
             ));
             self.read_fence = Some(read_fence);
@@ -1163,6 +1169,7 @@ impl WebSocketClientInner {
         message_handler: Option<&MessageHandler>,
         epoch_handler: Option<&EpochMessageHandler>,
         ping_handler: Option<&PingHandler>,
+        message_activity_filter: Option<&MessageActivityFilter>,
         idle_timeout_ms: Option<u64>,
     ) -> tokio::task::JoinHandle<()> {
         log::debug!("Started message handler task 'read'");
@@ -1174,6 +1181,7 @@ impl WebSocketClientInner {
         let message_handler = message_handler.cloned();
         let epoch_handler = epoch_handler.cloned();
         let ping_handler = ping_handler.cloned();
+        let message_activity_filter = message_activity_filter.cloned();
 
         tokio::task::spawn(async move {
             let mut last_data_time = dst::time::Instant::now();
@@ -1201,7 +1209,13 @@ impl WebSocketClientInner {
                 match read_result {
                     Ok(Some(Ok(Message::Binary(data)))) => {
                         log::trace!("Received message <binary> {} bytes", data.len());
-                        last_data_time = dst::time::Instant::now();
+                        let message = Message::Binary(data.clone());
+                        let is_application_activity = message_activity_filter
+                            .as_ref()
+                            .is_none_or(|filter| filter(&message));
+                        if is_application_activity {
+                            last_data_time = dst::time::Instant::now();
+                        }
 
                         if !ConnectionMode::from_atomic(&connection_state).is_active()
                             || !read_fence.is_valid()
@@ -1220,10 +1234,22 @@ impl WebSocketClientInner {
                         if let Some(ref handler) = epoch_handler {
                             handler(connection_epoch, Message::Binary(data));
                         }
+
+                        if !is_application_activity
+                            && idle_timeout_exceeded(last_data_time, idle_timeout)
+                        {
+                            break;
+                        }
                     }
                     Ok(Some(Ok(Message::Text(data)))) => {
                         log::trace!("Received message: {data:?}");
-                        last_data_time = dst::time::Instant::now();
+                        let message = Message::Text(data.clone());
+                        let is_application_activity = message_activity_filter
+                            .as_ref()
+                            .is_none_or(|filter| filter(&message));
+                        if is_application_activity {
+                            last_data_time = dst::time::Instant::now();
+                        }
 
                         if !ConnectionMode::from_atomic(&connection_state).is_active()
                             || !read_fence.is_valid()
@@ -1241,6 +1267,12 @@ impl WebSocketClientInner {
 
                         if let Some(ref handler) = epoch_handler {
                             handler(connection_epoch, Message::Text(data));
+                        }
+
+                        if !is_application_activity
+                            && idle_timeout_exceeded(last_data_time, idle_timeout)
+                        {
+                            break;
                         }
                     }
                     Ok(Some(Ok(Message::Ping(ping_data)))) => {
@@ -1917,6 +1949,41 @@ impl WebSocketClient {
         .await
     }
 
+    /// Creates a handler-mode client with adapter-defined application activity semantics.
+    ///
+    /// The filter is evaluated for incoming text and binary frames before the read idle timer is
+    /// refreshed. Returning `false` keeps protocol-level text heartbeats idle-neutral while the
+    /// ordinary message handler remains responsible for consuming or forwarding the frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the connection cannot be established or `message_handler` is `None`.
+    pub async fn connect_with_activity_filter(
+        config: WebSocketConfig,
+        message_handler: Option<MessageHandler>,
+        ping_handler: Option<PingHandler>,
+        post_reconnection: Option<Arc<dyn Fn() + Send + Sync>>,
+        keyed_quotas: Vec<(String, Quota)>,
+        default_quota: Option<Quota>,
+        message_activity_filter: MessageActivityFilter,
+    ) -> Result<Self, TransportError> {
+        let keyed_quotas = keyed_quotas
+            .into_iter()
+            .map(|(key, quota)| (Ustr::from(&key), quota))
+            .collect();
+        let rate_limiter = Arc::new(RateLimiter::new_with_quota(default_quota, keyed_quotas));
+        Self::connect_with_handlers(
+            config,
+            message_handler,
+            None,
+            ping_handler,
+            post_reconnection,
+            rate_limiter,
+            Some(message_activity_filter),
+        )
+        .await
+    }
+
     /// Creates a websocket client in **handler mode** sharing an externally-owned rate limiter.
     ///
     /// Use this constructor to share a single [`RateLimiter`] across multiple
@@ -1947,6 +2014,7 @@ impl WebSocketClient {
             ping_handler,
             post_reconnection,
             rate_limiter,
+            None,
         )
         .await
     }
@@ -1974,6 +2042,7 @@ impl WebSocketClient {
             ping_handler,
             post_reconnection,
             rate_limiter,
+            None,
         )
         .await
     }
@@ -1985,6 +2054,7 @@ impl WebSocketClient {
         ping_handler: Option<PingHandler>,
         post_reconnection: Option<Arc<dyn Fn() + Send + Sync>>,
         rate_limiter: Arc<RateLimiter<Ustr, MonotonicClock>>,
+        message_activity_filter: Option<MessageActivityFilter>,
     ) -> Result<Self, TransportError> {
         if message_handler.is_none() && epoch_handler.is_none() {
             return Err(TransportError::Io(std::io::Error::new(
@@ -1999,6 +2069,7 @@ impl WebSocketClient {
             message_handler,
             epoch_handler,
             ping_handler,
+            message_activity_filter,
         )
         .await?;
         let connection_mode = inner.connection_mode.clone();
@@ -4477,6 +4548,70 @@ mod rust_tests {
 
     #[rstest]
     #[tokio::test]
+    async fn test_idle_timeout_fires_when_text_heartbeat_is_not_application_activity() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = task::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+
+            for _ in 0..6_000 {
+                sleep(Duration::from_millis(1)).await;
+                if ws.send(WsMessage::Text("PONG".into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let (handler, _rx) = channel_message_handler();
+        let activity_filter: MessageActivityFilter =
+            Arc::new(|message| message.as_text() != Some("PONG"));
+        let config = WebSocketConfig {
+            url: format!("ws://127.0.0.1:{port}"),
+            headers: vec![],
+            heartbeat: None,
+            heartbeat_msg: None,
+            reconnect_timeout_ms: Some(2_000),
+            reconnect_delay_initial_ms: Some(50),
+            reconnect_delay_max_ms: Some(100),
+            reconnect_backoff_factor: Some(1.0),
+            reconnect_jitter_ms: Some(0),
+            reconnect_max_attempts: Some(1),
+            idle_timeout_ms: Some(500),
+            backend: TransportBackend::Tungstenite,
+            proxy_url: None,
+        };
+
+        let client = WebSocketClient::connect_with_activity_filter(
+            config,
+            Some(handler),
+            None,
+            None,
+            vec![],
+            None,
+            activity_filter,
+        )
+        .await
+        .unwrap();
+
+        wait_until_async(
+            || async { client.is_reconnecting() || client.is_disconnected() },
+            Duration::from_millis(1_500),
+        )
+        .await;
+
+        assert!(
+            !client.is_active(),
+            "text heartbeat replies must not keep an application-data idle connection active"
+        );
+
+        client.disconnect().await;
+        server.abort();
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn test_disconnect_during_backoff_exits_promptly() {
         // Verify that disconnect interrupts backoff sleep (Finding 1).
         // Server accepts then drops, no second listener -> reconnect fails -> enters backoff.
@@ -4934,6 +5069,7 @@ mod rust_tests {
             Some(&message_handler),
             None,
             Some(&ping_handler),
+            None,
             None,
         );
 

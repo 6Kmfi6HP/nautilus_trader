@@ -62,6 +62,13 @@ pub type MessageHandler = Arc<dyn Fn(Message) + Send + Sync>;
 /// every application or reconnect-control message carries the epoch of its originating reader.
 pub type EpochMessageHandler = Arc<dyn Fn(u64, Message) + Send + Sync>;
 
+/// Function type for deciding whether an incoming application frame resets the idle timer.
+///
+/// Protocol heartbeat replies can use text frames rather than WebSocket control frames. Adapters
+/// with that contract can classify those replies as idle-neutral while still forwarding or
+/// consuming them in their ordinary message handler.
+pub type MessageActivityFilter = Arc<dyn Fn(&Message) -> bool + Send + Sync>;
+
 /// Function type for handling WebSocket ping messages.
 pub type PingHandler = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
 

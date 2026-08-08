@@ -112,6 +112,12 @@ pub(crate) enum RecoverySnapshotSubmissionOutcome {
     },
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct RecoverySnapshotRequest {
+    pub(crate) key: super::recovery::LiveBookRecoveryKey,
+    pub(crate) snapshot_ordinal: u64,
+}
+
 impl RecoverySnapshotSubmissionOutcome {
     pub(crate) fn asset_id(&self) -> Ustr {
         match self {
@@ -527,21 +533,77 @@ impl PolymarketMarketPoolHandle {
         self.inner.reconnect_shard(shard_id).await
     }
 
+    pub(crate) async fn prepare_recovery_snapshot_requests(
+        &self,
+        shard_id: u64,
+        asset_ids: &[String],
+    ) -> anyhow::Result<Vec<RecoverySnapshotRequest>> {
+        let _wire = self.inner.wire_mutex.lock().await;
+        let recovery = self.inner.book_recovery();
+        let mut keys = asset_ids
+            .iter()
+            .filter_map(|asset_id| recovery.current_state(asset_id))
+            .filter(|(key, status)| {
+                key.shard_id == shard_id
+                    && matches!(
+                        status,
+                        super::recovery::LiveBookRecoveryStatus::AwaitingRest
+                            | super::recovery::LiveBookRecoveryStatus::AwaitingWebSocketAfterRest
+                    )
+            })
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>();
+        keys.sort_by_key(|key| key.asset_id);
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let ingress_ordinal = {
+            let state = self.inner.state.lock().expect("pool state mutex poisoned");
+            let pool_shard_id = usize::try_from(shard_id)
+                .map_err(|_| anyhow::anyhow!("Invalid market shard ID {shard_id}"))?;
+            state
+                .shards
+                .get(&pool_shard_id)
+                .ok_or_else(|| anyhow::anyhow!("Market shard {shard_id} is not connected"))?
+                .client
+                .ingress_ordinal_state()
+        };
+        let previous = ingress_ordinal
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |ordinal| {
+                ordinal.checked_add(1)
+            })
+            .map_err(|_| anyhow::anyhow!("Market ingress ordinal overflow"))?;
+        let snapshot_ordinal = previous + 1;
+        Ok(keys
+            .into_iter()
+            .map(|key| RecoverySnapshotRequest {
+                key,
+                snapshot_ordinal,
+            })
+            .collect())
+    }
+
     pub(crate) async fn submit_recovery_snapshots(
         &self,
-        mut snapshots: Vec<PolymarketBookSnapshot>,
+        mut snapshots: Vec<(RecoverySnapshotRequest, PolymarketBookSnapshot)>,
     ) -> Vec<RecoverySnapshotSubmissionOutcome> {
-        snapshots.sort_by_key(|snapshot| snapshot.asset_id);
+        snapshots.sort_by_key(|(_, snapshot)| snapshot.asset_id);
         let mut outcomes = Vec::with_capacity(snapshots.len());
-        for snapshot in snapshots {
+        for (request, snapshot) in snapshots {
             let asset_id = snapshot.asset_id;
-            if !matches!(
-                self.inner.book_recovery().status(asset_id.as_str()),
-                Some(
-                    super::recovery::LiveBookRecoveryStatus::AwaitingRest
-                        | super::recovery::LiveBookRecoveryStatus::AwaitingWebSocketAfterRest
+            if request.key.asset_id != asset_id
+                || !matches!(
+                    self.inner.book_recovery().current_state(asset_id.as_str()),
+                    Some((key, status))
+                        if key == request.key
+                            && matches!(
+                                status,
+                                super::recovery::LiveBookRecoveryStatus::AwaitingRest
+                                    | super::recovery::LiveBookRecoveryStatus::AwaitingWebSocketAfterRest
+                            )
                 )
-            ) {
+            {
                 outcomes.push(RecoverySnapshotSubmissionOutcome::Skipped(asset_id));
                 continue;
             }
@@ -567,7 +629,10 @@ impl PolymarketMarketPoolHandle {
                 });
                 continue;
             };
-            match handle.recovery_snapshot(snapshot).await {
+            match handle
+                .recovery_snapshot(snapshot, request.key, request.snapshot_ordinal)
+                .await
+            {
                 Ok(()) => outcomes.push(RecoverySnapshotSubmissionOutcome::Submitted(asset_id)),
                 Err(e) => {
                     outcomes.push(RecoverySnapshotSubmissionOutcome::Failed { asset_id, error: e });
@@ -1769,13 +1834,29 @@ mod tests {
             Some(LiveBookRecoveryStatus::AwaitingRest)
         ));
 
+        let requests = handle
+            .prepare_recovery_snapshot_requests(
+                PRIMARY_SHARD_ID as u64,
+                &["token-a".to_string(), "token-b".to_string()],
+            )
+            .await
+            .expect("prepare recovery snapshot requests")
+            .into_iter()
+            .map(|request| (request.key.asset_id, request))
+            .collect::<AHashMap<_, _>>();
         let submission = tokio::spawn({
             let handle = handle.clone();
             async move {
                 handle
                     .submit_recovery_snapshots(vec![
-                        book_snapshot("token-b"),
-                        book_snapshot("token-a"),
+                        (
+                            requests[&Ustr::from("token-b")].clone(),
+                            book_snapshot("token-b"),
+                        ),
+                        (
+                            requests[&Ustr::from("token-a")].clone(),
+                            book_snapshot("token-a"),
+                        ),
                     ])
                     .await
             }
@@ -1783,6 +1864,7 @@ mod tests {
         let HandlerCommand::RecoverySnapshot {
             snapshot,
             completion,
+            ..
         } = rx.recv().await.expect("recovery snapshot command")
         else {
             panic!("expected RecoverySnapshot command");
@@ -1802,6 +1884,78 @@ mod tests {
             outcomes[1],
             RecoverySnapshotSubmissionOutcome::Submitted(asset_id)
                 if asset_id == Ustr::from("token-b")
+        ));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn recovery_snapshot_uses_request_time_cut_when_ws_advances_during_http() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
+        let handle = Handle::test_single_shard(tx, &["token-a"]);
+        let recovery = handle.inner.book_recovery();
+        let _ = recovery.begin(
+            vec!["token-a".to_string()],
+            1,
+            PRIMARY_SHARD_ID as u64,
+            0,
+            Duration::ZERO,
+        );
+        let _ = recovery.poll_timeouts(Duration::from_secs(10));
+        let _ =
+            recovery.resume_after_reconnect(PRIMARY_SHARD_ID as u64, 2, 0, Duration::from_secs(11));
+        let _ = recovery.poll_timeouts(Duration::from_secs(21));
+
+        let requests = handle
+            .prepare_recovery_snapshot_requests(PRIMARY_SHARD_ID as u64, &["token-a".to_string()])
+            .await
+            .expect("reserve request-time recovery cut");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].snapshot_ordinal, 1);
+
+        let ingress_ordinal = {
+            let state = handle
+                .inner
+                .state
+                .lock()
+                .expect("pool state mutex poisoned");
+            state
+                .shards
+                .get(&PRIMARY_SHARD_ID)
+                .expect("primary shard")
+                .client
+                .ingress_ordinal_state()
+        };
+        ingress_ordinal.fetch_add(5, Ordering::AcqRel);
+
+        let submission = tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                handle
+                    .submit_recovery_snapshots(vec![(
+                        requests[0].clone(),
+                        book_snapshot("token-a"),
+                    )])
+                    .await
+            }
+        });
+        let HandlerCommand::RecoverySnapshot {
+            key,
+            snapshot_ordinal,
+            completion,
+            ..
+        } = rx.recv().await.expect("recovery snapshot command")
+        else {
+            panic!("expected RecoverySnapshot command");
+        };
+        assert_eq!(key.connection_epoch, 2);
+        assert_eq!(snapshot_ordinal, 1);
+        assert_eq!(ingress_ordinal.load(Ordering::Acquire), 6);
+        completion.send(Ok(())).expect("complete recovery snapshot");
+
+        assert!(matches!(
+            submission.await.expect("submission task").as_slice(),
+            [RecoverySnapshotSubmissionOutcome::Submitted(asset_id)]
+                if *asset_id == Ustr::from("token-a")
         ));
     }
 

@@ -93,6 +93,8 @@ pub enum HandlerCommand {
     /// Inject a recovery-only REST snapshot into the shard's ordered ingress stream.
     RecoverySnapshot {
         snapshot: PolymarketBookSnapshot,
+        key: super::recovery::LiveBookRecoveryKey,
+        snapshot_ordinal: u64,
         completion: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     },
     /// Send the authenticated subscribe message on the user channel.
@@ -660,17 +662,14 @@ impl FeedHandler {
                         }
                         HandlerCommand::RecoverySnapshot {
                             snapshot,
+                            key,
+                            snapshot_ordinal,
                             completion,
                         } => {
-                            let previous = self
-                                .ingress_ordinal_state
-                                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |ordinal| {
-                                    ordinal.checked_add(1)
-                                })
-                                .expect("market ingress ordinal overflow");
-                            let result = match self.recovery.accept_rest_snapshot_current(
+                            let result = match self.recovery.accept_rest_snapshot(
+                                &key,
                                 snapshot,
-                                previous + 1,
+                                snapshot_ordinal,
                                 self.recovery_now(),
                             ) {
                                 Some(batch) => self

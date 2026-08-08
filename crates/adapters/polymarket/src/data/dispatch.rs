@@ -379,16 +379,23 @@ fn handle_book_recovery_batch_with_commit_hooks<F, G>(
     let recovery_guard = recovery_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if adapter_watermark_locked(ctx, instrument_id).is_some_and(|watermark| snapshot_ts < watermark)
-    {
-        drop(recovery_guard);
-        let _ = recovery.reject_commit(
-            &batch.key,
-            snapshot_ordinal,
-            source,
-            recovery_now,
-            format!("Recovery snapshot timestamp {snapshot_ts} regressed behind adapter state"),
+    let book_watermark = adapter_book_watermark_locked(ctx, instrument_id);
+    if book_watermark.is_some_and(|watermark| snapshot_ts < watermark) {
+        let book_watermark = book_watermark.expect("checked book watermark");
+        let quote_watermark = adapter_quote_watermark_locked(ctx, instrument_id)
+            .map_or_else(|| "none".to_string(), |watermark| watermark.to_string());
+        let reason = format!(
+            "stage=adapter_book_watermark reason=timestamp_regression snapshot_ts={snapshot_ts} book_watermark={book_watermark} quote_watermark={quote_watermark}",
         );
+        log::warn!(
+            "book_recovery_commit_rejected asset_id={} recovery_epoch={} connection_epoch={} shard_id={} source={source:?} ordinal={snapshot_ordinal} {reason}",
+            batch.key.asset_id,
+            batch.key.recovery_epoch,
+            batch.key.connection_epoch,
+            batch.key.shard_id,
+        );
+        drop(recovery_guard);
+        let _ = recovery.reject_commit(&batch.key, snapshot_ordinal, source, recovery_now, reason);
         return;
     }
     let mut recovered_book = ctx.order_books.get(&instrument_id).map_or_else(
@@ -775,17 +782,30 @@ fn adapter_watermark_locked(
     ctx: &WsMessageContext,
     instrument_id: InstrumentId,
 ) -> Option<nautilus_core::UnixNanos> {
-    let book_ts = ctx.order_books.get(&instrument_id).map(|book| book.ts_last);
-    let quote_ts = ctx
-        .last_quotes
-        .get(&instrument_id)
-        .map(|quote| quote.ts_event);
+    let book_ts = adapter_book_watermark_locked(ctx, instrument_id);
+    let quote_ts = adapter_quote_watermark_locked(ctx, instrument_id);
     match (book_ts, quote_ts) {
         (Some(book), Some(quote)) => Some(book.max(quote)),
         (Some(book), None) => Some(book),
         (None, Some(quote)) => Some(quote),
         (None, None) => None,
     }
+}
+
+fn adapter_book_watermark_locked(
+    ctx: &WsMessageContext,
+    instrument_id: InstrumentId,
+) -> Option<nautilus_core::UnixNanos> {
+    ctx.order_books.get(&instrument_id).map(|book| book.ts_last)
+}
+
+fn adapter_quote_watermark_locked(
+    ctx: &WsMessageContext,
+    instrument_id: InstrumentId,
+) -> Option<nautilus_core::UnixNanos> {
+    ctx.last_quotes
+        .get(&instrument_id)
+        .map(|quote| quote.ts_event)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4183,6 +4203,108 @@ mod tests {
             recovery.status(asset_id),
             Some(crate::websocket::recovery::LiveBookRecoveryStatus::Backoff { .. })
         ));
+        let actions = recovery.poll_timeouts(StdDuration::from_secs(1));
+        let [LiveBookRecoveryAction::ReconnectShard(failure)] = actions.as_slice() else {
+            panic!("expected exact reconnect action, received {actions:?}");
+        };
+        assert!(failure.reason.contains("stage=adapter_book_watermark"));
+        assert!(failure.reason.contains("reason=timestamp_regression"));
+        assert!(failure.reason.contains("snapshot_ts=90000000"));
+        assert!(failure.reason.contains("book_watermark=100000000"));
+        assert!(failure.reason.contains("quote_watermark=none"));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn newer_quote_watermark_does_not_block_book_recovery() {
+        let asset_id = "0xQUOTE-AHEAD-OF-BOOK";
+        let market = "0xMARKET";
+        let (ctx, mut data_rx) = make_ws_ctx();
+        let instrument =
+            seed_instrument(&ctx, asset_id, Price::from("0.01"), Quantity::from("0.01"));
+        let instrument_id = instrument.id();
+        ctx.active_delta_subs.insert(instrument_id);
+        ctx.active_quote_subs.insert(instrument_id);
+        handle_market_message(
+            make_snapshot_at(market, asset_id, &[("0.48", "5"), ("0.52", "6")], "80"),
+            &ctx,
+        );
+        while data_rx.try_recv().is_ok() {}
+        ctx.last_quotes
+            .insert(instrument_id, quote_at(instrument_id, 100));
+
+        let recovery = LiveBookRecovery::default();
+        let recovery_now = StdDuration::from_secs(1);
+        let _ = recovery.begin(vec![asset_id.to_string()], 3, 7, 10, StdDuration::ZERO);
+        let recovery_batch = match recovery.accept_snapshot(
+            MarketIngress {
+                message: make_snapshot_at(
+                    market,
+                    asset_id,
+                    &[("0.47", "50"), ("0.53", "60")],
+                    "90",
+                ),
+                shard_id: 7,
+                connection_epoch: 3,
+                ingress_ordinal: 11,
+            },
+            recovery_now,
+        ) {
+            AcceptSnapshotResult::Commit(batch) => batch,
+            other => panic!("expected recovery batch, received {other:?}"),
+        };
+
+        handle_book_recovery_batch(recovery_batch, &ctx, recovery.clone(), recovery_now);
+        let DataEvent::BookRecovery(managed_batch) = data_rx
+            .try_recv()
+            .expect("quote-only watermark must not block managed recovery")
+        else {
+            panic!("expected managed recovery batch");
+        };
+        managed_batch
+            .commit_ticket
+            .try_claim()
+            .expect("claim managed commit");
+        managed_batch
+            .commit_ticket
+            .complete_applied()
+            .expect("complete managed commit");
+        managed_batch
+            .completion
+            .send(BookRecoveryCommit::Applied {
+                instrument_id,
+                recovery_epoch: managed_batch.recovery_epoch,
+                connection_epoch: managed_batch.connection_epoch,
+                ts_last: managed_batch.expected_ts_last,
+            })
+            .expect("dispatch completion receiver remains active");
+        wait_until_async(
+            || {
+                let recovery = recovery.clone();
+                async move { recovery.status(asset_id).is_none() }
+            },
+            StdDuration::from_secs(1),
+        )
+        .await;
+
+        assert_eq!(
+            ctx.order_books
+                .get(&instrument_id)
+                .expect("recovered book installed")
+                .ts_last,
+            UnixNanos::from(90_000_000),
+        );
+        assert_eq!(
+            ctx.last_quotes
+                .get(&instrument_id)
+                .expect("newer quote remains installed")
+                .ts_event,
+            UnixNanos::from(100_000_000),
+        );
+        assert!(
+            data_rx.try_recv().is_err(),
+            "stale recovery quote must not emit"
+        );
     }
 
     #[rstest]

@@ -146,6 +146,8 @@ use metrics::{RunnerChannelQueueDepths, RunnerMetricChannel, RunnerMetrics};
 use state::{EngineConnectionStatus, RunningTransition};
 pub use state::{LiveNodeHandle, NodeState};
 
+const DATA_EVENT_FAIRNESS_BURST_LIMIT: usize = 32;
+
 /// High-level abstraction for a live Nautilus system node.
 ///
 /// Provides a simplified interface for running live systems
@@ -1244,11 +1246,18 @@ impl LiveNode {
         let metrics_start = dst::time::Instant::now();
         metrics.reset();
         let mut consecutive_data_commands = 0usize;
+        let mut consecutive_priority_work = 0usize;
 
         loop {
             let shutdown_deadline = self.shutdown_deadline;
             let is_shutting_down = self.state() == NodeState::ShuttingDown;
             let is_running = self.state() == NodeState::Running;
+            let data_event_waiting = !data_evt_rx.is_empty();
+            if !data_event_waiting {
+                consecutive_priority_work = 0;
+            }
+            let priority_work_enabled =
+                !data_event_waiting || consecutive_priority_work < DATA_EVENT_FAIRNESS_BURST_LIMIT;
             tokio::select! {
                 biased;
 
@@ -1289,7 +1298,8 @@ impl LiveNode {
                         Some(task) => task.future.as_mut().await,
                         None => std::future::pending::<ReportTaskOutcome<OpenOrderReportResult>>().await,
                     }
-                }, if open_order_report_task.is_some() => {
+                }, if open_order_report_task.is_some() && priority_work_enabled => {
+                    consecutive_priority_work = consecutive_priority_work.saturating_add(1);
                     let maintenance_start = dst::time::Instant::now();
 
                     drop(open_order_report_task.take());
@@ -1326,7 +1336,8 @@ impl LiveNode {
                         Some(task) => task.future.as_mut().await,
                         None => std::future::pending::<ReportTaskOutcome<Vec<TargetedOrderReportResult>>>().await,
                     }
-                }, if targeted_order_report_task.is_some() => {
+                }, if targeted_order_report_task.is_some() && priority_work_enabled => {
+                    consecutive_priority_work = consecutive_priority_work.saturating_add(1);
                     let maintenance_start = dst::time::Instant::now();
 
                     let planned_client_order_ids = targeted_order_report_task
@@ -1355,7 +1366,8 @@ impl LiveNode {
                         Some(task) => task.future.as_mut().await,
                         None => std::future::pending::<ReportTaskOutcome<PositionReportResult>>().await,
                     }
-                }, if position_report_task.is_some() => {
+                }, if position_report_task.is_some() && priority_work_enabled => {
+                    consecutive_priority_work = consecutive_priority_work.saturating_add(1);
                     let maintenance_start = dst::time::Instant::now();
 
                     drop(position_report_task.take());
@@ -1383,7 +1395,8 @@ impl LiveNode {
 
                 // Maintenance dispatcher (before event processing to avoid
                 // starvation). See module docs for design rationale.
-                _ = maintenance_timer.tick(), if is_running => {
+                _ = maintenance_timer.tick(), if is_running && priority_work_enabled => {
+                    consecutive_priority_work = consecutive_priority_work.saturating_add(1);
                     let maintenance_start = dst::time::Instant::now();
                     metrics.publish_queue_depths(
                         RunnerChannelQueueDepths::from_receivers(
@@ -1457,7 +1470,8 @@ impl LiveNode {
                 // ordered ahead of data events so a strategy action (cancel,
                 // submit, etc.) is not delayed behind a market data backlog
                 // when the biased select polls receivers each iteration.
-                Some(handler) = time_evt_rx.recv() => {
+                Some(handler) = time_evt_rx.recv(), if priority_work_enabled => {
+                    consecutive_priority_work = consecutive_priority_work.saturating_add(1);
                     let dispatch_start = dst::time::Instant::now();
                     let dispatched = AsyncRunner::handle_time_event(handler);
 
@@ -1475,7 +1489,8 @@ impl LiveNode {
                         );
                     }
                 }
-                Some(evt) = exec_evt_rx.recv() => {
+                Some(evt) = exec_evt_rx.recv(), if priority_work_enabled => {
+                    consecutive_priority_work = consecutive_priority_work.saturating_add(1);
                     let dispatch_start = dst::time::Instant::now();
 
                     if is_shutting_down {
@@ -1491,7 +1506,8 @@ impl LiveNode {
                         metrics_start,
                     );
                 }
-                Some(cmd) = exec_cmd_rx.recv() => {
+                Some(cmd) = exec_cmd_rx.recv(), if priority_work_enabled => {
+                    consecutive_priority_work = consecutive_priority_work.saturating_add(1);
                     let dispatch_start = dst::time::Instant::now();
 
                     if is_shutting_down {
@@ -1507,7 +1523,8 @@ impl LiveNode {
                         metrics_start,
                     );
                 }
-                message = recv_external_msgbus_message(&mut external_msgbus_rx) => {
+                message = recv_external_msgbus_message(&mut external_msgbus_rx), if priority_work_enabled => {
+                    consecutive_priority_work = consecutive_priority_work.saturating_add(1);
                     let external_msgbus_start = dst::time::Instant::now();
 
                     match message {
@@ -1552,6 +1569,7 @@ impl LiveNode {
                             );
                         }
                         PendingDataMessage::Event(event) => {
+                            consecutive_priority_work = 0;
                             if is_shutting_down {
                                 log::debug!("Residual data event: {event:?}");
                                 residual_events += 1;
@@ -5577,6 +5595,199 @@ mod tests {
             ),
             TimeEventCallback::RustLocal(Rc::new(|_| {})),
         )
+    }
+
+    fn self_replenishing_time_event(
+        remaining: Rc<Cell<usize>>,
+        dispatched: Rc<Cell<usize>>,
+        sender: std::sync::Arc<dyn nautilus_common::runner::TimeEventSender>,
+        observe_recovery: Rc<dyn Fn()>,
+    ) -> TimeEventMessage {
+        use nautilus_common::timer::{TimeEvent, TimeEventCallback};
+        use ustr::Ustr;
+
+        TimeEventMessage::new(
+            TimeEvent::new(
+                Ustr::from("self-replenishing-test-timer"),
+                UUID4::new(),
+                UnixNanos::default(),
+                UnixNanos::default(),
+            ),
+            TimeEventCallback::RustLocal(Rc::new(move |_| {
+                observe_recovery();
+                let pending = remaining.get();
+                assert!(pending > 0);
+                remaining.set(pending - 1);
+                dispatched.set(dispatched.get() + 1);
+                if pending > 1 {
+                    sender.send(self_replenishing_time_event(
+                        remaining.clone(),
+                        dispatched.clone(),
+                        sender.clone(),
+                        observe_recovery.clone(),
+                    ));
+                }
+            })),
+        )
+    }
+
+    fn managed_recovery_fixture(
+        instrument_id: InstrumentId,
+    ) -> (DataCommand, nautilus_model::data::OrderBookDeltas) {
+        use nautilus_common::messages::data::{SubscribeCommand, subscribe::SubscribeBookDeltas};
+        use nautilus_model::{
+            data::{BookOrder, OrderBookDelta, OrderBookDeltas},
+            enums::{BookAction, BookType},
+        };
+
+        let subscribe =
+            DataCommand::Subscribe(SubscribeCommand::BookDeltas(SubscribeBookDeltas::new(
+                instrument_id,
+                BookType::L2_MBP,
+                None,
+                Some(instrument_id.venue),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                true,
+                None,
+                None,
+            )));
+        let deltas = OrderBookDeltas::new(
+            instrument_id,
+            vec![
+                OrderBookDelta::clear(instrument_id, 1, UnixNanos::from(100), UnixNanos::from(100)),
+                OrderBookDelta::new(
+                    instrument_id,
+                    BookAction::Add,
+                    BookOrder::new(OrderSide::Buy, Price::from("101.00"), Quantity::from(5), 1),
+                    0,
+                    2,
+                    UnixNanos::from(101),
+                    UnixNanos::from(101),
+                ),
+                OrderBookDelta::new(
+                    instrument_id,
+                    BookAction::Add,
+                    BookOrder::new(OrderSide::Sell, Price::from("102.00"), Quantity::from(6), 2),
+                    0,
+                    3,
+                    UnixNanos::from(102),
+                    UnixNanos::from(102),
+                ),
+            ],
+        );
+        (subscribe, deltas)
+    }
+
+    #[cfg_attr(
+        not(all(feature = "simulation", madsim)),
+        tokio::test(flavor = "current_thread", start_paused = true)
+    )]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    async fn test_live_node_bounds_time_event_priority_before_managed_recovery() {
+        use nautilus_common::{messages::data::BookRecoveryBatch, runner::get_time_event_sender};
+        use nautilus_model::identifiers::Venue;
+
+        const MAX_TIME_EVENTS_BEFORE_RECOVERY: usize = 32;
+        const REPLENISHING_TIME_EVENTS: usize = 64;
+
+        let config = LiveNodeConfig {
+            exec_engine: crate::config::LiveExecEngineConfig {
+                reconciliation: false,
+                ..Default::default()
+            },
+            timeout_connection: Duration::ZERO,
+            timeout_reconciliation: Duration::ZERO,
+            timeout_portfolio: Duration::ZERO,
+            timeout_disconnection: Duration::ZERO,
+            delay_post_stop: Duration::ZERO,
+            timeout_shutdown: Duration::ZERO,
+            ..Default::default()
+        };
+        let mut node = LiveNode::build("RecoveryFairnessNode".to_string(), Some(config)).unwrap();
+        let handle = node.handle();
+        let cache = node.kernel.cache();
+        let instrument_id = InstrumentId::new("RECOVERY".into(), Venue::from("TEST"));
+        let (subscribe, deltas) = managed_recovery_fixture(instrument_id);
+        let (recovery, completion) = BookRecoveryBatch::new(deltas, 7, 11, UnixNanos::from(102));
+        let time_events_remaining = Rc::new(Cell::new(REPLENISHING_TIME_EVENTS));
+        let time_events_dispatched = Rc::new(Cell::new(0));
+        let completion = Rc::new(RefCell::new(completion));
+        let observed_commit = Rc::new(RefCell::new(None));
+        let ack_after_time_events = Rc::new(Cell::new(None));
+        let observe_recovery: Rc<dyn Fn()> = Rc::new({
+            let completion = completion.clone();
+            let observed_commit = observed_commit.clone();
+            let ack_after_time_events = ack_after_time_events.clone();
+            let time_events_dispatched = time_events_dispatched.clone();
+            move || {
+                if observed_commit.borrow().is_some() {
+                    return;
+                }
+                if let Ok(Some(commit)) = completion.borrow_mut().try_recv() {
+                    ack_after_time_events.set(Some(time_events_dispatched.get()));
+                    observed_commit.replace(Some(commit));
+                }
+            }
+        });
+
+        let driver_handle = handle.clone();
+        let driver = async {
+            while !driver_handle.is_running() {
+                dst::task::yield_now().await;
+            }
+
+            AsyncRunner::handle_data_command(subscribe);
+            let data_sender = get_data_event_sender();
+            let time_sender = get_time_event_sender();
+            data_sender.send(DataEvent::BookRecovery(recovery)).unwrap();
+            time_sender.send(self_replenishing_time_event(
+                time_events_remaining.clone(),
+                time_events_dispatched.clone(),
+                time_sender.clone(),
+                observe_recovery.clone(),
+            ));
+
+            while observed_commit.borrow().is_none() {
+                observe_recovery();
+                dst::task::yield_now().await;
+            }
+            let commit = observed_commit
+                .borrow_mut()
+                .take()
+                .expect("managed recovery ACK");
+            assert!(matches!(
+                commit,
+                nautilus_common::messages::data::BookRecoveryCommit::Applied {
+                    instrument_id: ack_instrument_id,
+                    recovery_epoch: 7,
+                    connection_epoch: 11,
+                    ts_last,
+                } if ack_instrument_id == instrument_id && ts_last == UnixNanos::from(102)
+            ));
+            let time_events_before_ack = ack_after_time_events
+                .get()
+                .expect("managed recovery ACK observation");
+            assert!(
+                time_events_before_ack <= MAX_TIME_EVENTS_BEFORE_RECOVERY,
+                "managed recovery waited behind {time_events_before_ack} continuously ready time events",
+            );
+            {
+                let cache = cache.borrow();
+                let book = cache
+                    .order_book(&instrument_id)
+                    .expect("managed recovery book");
+                assert_eq!(book.best_bid_price(), Some(Price::from("101.00")));
+                assert_eq!(book.best_ask_price(), Some(Price::from("102.00")));
+            }
+
+            driver_handle.stop();
+            advance_clock(Duration::from_millis(100)).await;
+        };
+
+        tokio::join!(driver, async { node.run().await.unwrap() });
+        assert_eq!(handle.state(), NodeState::Stopped);
     }
 
     fn stub_trading_command() -> TradingCommand {
