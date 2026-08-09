@@ -33,6 +33,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d05a42 # v6.0.0
+        with:
+          python-version: "3.12"
+
       - name: Validate develop release plan
         id: plan
         run: >-
